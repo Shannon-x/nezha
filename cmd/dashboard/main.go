@@ -97,6 +97,10 @@ func initSystem(bus chan<- *model.Service) error {
 	// fork: 启动安全自检（bcrypt 校验较慢，异步执行不拖慢启动）
 	go singleton.RunSecurityAudit(dashboardCliParam.ConfigFile)
 
+	if err := singleton.RegisterAutoHistoryCleanupCron(); err != nil {
+		return err
+	}
+
 	if _, err := singleton.CronShared.AddFunc("0 30 3 * * *", singleton.CleanMonitorHistory); err != nil {
 		return err
 	}
@@ -112,6 +116,14 @@ func initSystem(bus chan<- *model.Service) error {
 
 	// 在线会话保留清理：超出后台设置的统计窗口后删除
 	if _, err := singleton.CronShared.AddFunc("0 30 4 * * *", singleton.PruneOnlineSessions); err != nil {
+		return err
+	}
+
+	// 服务器运行时快照：批量写入，并清理已删除服务器的残留快照
+	if _, err := singleton.CronShared.AddFunc("@every 30s", singleton.FlushServerSnapshots); err != nil {
+		return err
+	}
+	if _, err := singleton.CronShared.AddFunc("0 35 4 * * *", singleton.PruneServerSnapshots); err != nil {
 		return err
 	}
 
@@ -194,6 +206,9 @@ func main() {
 			dbConfig = dashboardCliParam.databaseConfig(singleton.Conf.Database)
 			return singleton.InitDB(dbConfig)
 		},
+		// A compaction requested by a history cleanup runs before anything
+		// else uses the database or anything serves.
+		func() error { singleton.RunPendingVacuum(); return nil },
 		singleton.InitTSDB,
 		func() error { return initSystem(serviceSentinelDispatchBus) },
 		func() error {
@@ -211,7 +226,7 @@ func main() {
 	defer requestRestart()
 	var restartRequested atomic.Bool
 	singleton.RequestRestart = func() {
-		log.Println("NEZHA>> Restarting to apply a restore")
+		log.Println("NEZHA>> Restarting to apply a restore or compact the database")
 		restartRequested.Store(true)
 		requestRestart()
 	}
@@ -297,6 +312,7 @@ func main() {
 		log.Println("NEZHA>> Graceful::START")
 		rpc.CloseReceiptGate()
 		singleton.RecordTransferHourlyUsage()
+		singleton.ServerSnapshotShared.Flush(true)
 		singleton.CloseTSDB()
 		log.Println("NEZHA>> Graceful::END")
 		var err error
@@ -314,7 +330,7 @@ func main() {
 
 	close(errChan)
 	if restartRequested.Load() {
-		log.Println("NEZHA>> Exiting so that the supervisor restarts the dashboard with the restored data")
+		log.Println("NEZHA>> Exiting so that the supervisor restarts the dashboard")
 		os.Exit(3)
 	}
 }

@@ -34,8 +34,8 @@ const (
 
 const (
 	// DefaultMaxBackupBytes caps a downloaded or uploaded backup file and the
-	// size of its decrypted payload.
-	DefaultMaxBackupBytes int64 = 256 << 20
+	// size of its decrypted payload unless EnvMaxSizeMB sets another limit.
+	DefaultMaxBackupBytes int64 = 1 << 30
 	// PreRestoreKeep is how many pre-restore backups retention keeps.
 	PreRestoreKeep = 3
 	// ResetConfirmWord must be sent to reset the backup password.
@@ -45,12 +45,18 @@ const (
 	listCacheTTL  = 30 * time.Second
 	backupTimeout = 30 * time.Minute
 	uploadRetries = 3
+	// databaseLockWait bounds how long a backup waits for the shared database
+	// lock: long enough for a service history cleanup or an incremental
+	// reclamation to finish, short enough to fail the job with ErrDatabaseBusy
+	// instead of sitting out the whole backup timeout.
+	databaseLockWait = 10 * time.Minute
 )
 
 var (
 	ErrNotConfigured     = errors.New("backup storage and password must be configured first")
 	ErrStorageMissing    = errors.New("backup storage is not configured")
 	ErrBusy              = errors.New("another backup or restore operation is in progress")
+	ErrDatabaseBusy      = errors.New("another database cleanup or maintenance is in progress")
 	ErrRestarting        = errors.New("the dashboard is restarting to apply a restore")
 	ErrInvalidName       = errors.New("invalid backup name")
 	ErrPasswordSet       = errors.New("backup password is already set; change or reset it instead")
@@ -77,11 +83,16 @@ func (e *LockedError) Is(target error) bool { return target == ErrLockedByEnv }
 type Options struct {
 	// DataDir holds temporary files, staged restores, restore results and
 	// the audit log. The dashboard locates it relative to the config file.
-	DataDir    string
-	ConfigPath string
-	// DatabasePath identifies the live SQLite file. A restore
-	// can only be applied to the database for which it was requested.
+	DataDir string
+	// DatabasePath identifies the live SQLite file for restore target checks
+	// and for estimating the space required for a backup.
 	DatabasePath string
+	// DatabaseSize returns the logical size of the live database as SQLite
+	// sees it (page_count * page_size), which includes the pages committed
+	// to a write-ahead log but not yet copied into DatabasePath. When it is
+	// nil or fails, the size of DatabasePath plus its -wal file is used.
+	DatabaseSize func(ctx context.Context) (int64, error)
+	ConfigPath   string
 	SettingsPath string
 	Version      string
 	// Snapshot writes a consistent copy of the live database to dst.
@@ -100,6 +111,20 @@ type Options struct {
 	AllowLoopbackHTTP bool
 	// RetryDelay is the base delay between upload attempts.
 	RetryDelay time.Duration
+	// DiskFree returns the bytes available on the file system of a
+	// directory (tests replace it).
+	DiskFree func(dir string) (int64, error)
+	// DatabaseLock, when set, is shared with other operations that rewrite
+	// the database (cleanup, VACUUM). Apply takes it with TryLock before the
+	// pre-restore backup and keeps it through the restart, so none of them
+	// runs while a restore is applied, and a restore is refused while one runs.
+	DatabaseLock TryLocker
+}
+
+// TryLocker is implemented by *sync.Mutex.
+type TryLocker interface {
+	TryLock() bool
+	Unlock()
 }
 
 // Manager runs backups and restores.
@@ -121,6 +146,8 @@ type Manager struct {
 	listCache []BackupInfo
 	listAt    time.Time
 	statCache map[string]ObjectInfo
+
+	uploadMu sync.Mutex // one uploaded backup received and checked at a time
 
 	restoreMu sync.Mutex
 	stage     *restoreStage
@@ -156,6 +183,9 @@ func NewManager(opts Options) (*Manager, error) {
 	}
 	if opts.MaxBackupBytes <= 0 {
 		opts.MaxBackupBytes = DefaultMaxBackupBytes
+	}
+	if opts.DiskFree == nil {
+		opts.DiskFree = DiskFree
 	}
 	if opts.RetryDelay <= 0 {
 		opts.RetryDelay = 2 * time.Second
@@ -735,7 +765,7 @@ func (m *Manager) StartBackup(trigger Trigger, actor Actor) (BackupInfo, error) 
 		defer m.op.Unlock()
 		ctx, cancel := context.WithTimeout(context.Background(), backupTimeout)
 		defer cancel()
-		info, err := m.runBackup(ctx, name, s)
+		info, err := m.runBackup(ctx, name, s, false)
 		m.finishJob(job, info, err)
 		m.audit.record(auditEntry{Action: "backup", Actor: actor, Name: name, SHA256: info.SHA256, Result: resultOf(err), Error: errString(err)})
 		if err != nil {
@@ -750,8 +780,63 @@ func (m *Manager) StartBackup(trigger Trigger, actor Actor) (BackupInfo, error) 
 	return job, nil
 }
 
-// runBackup takes the snapshot, encrypts it and uploads it. The caller holds m.op.
-func (m *Manager) runBackup(ctx context.Context, name string, s Settings) (BackupInfo, error) {
+// databaseSize bounds the size of a snapshot of the live database. VACUUM
+// INTO copies the committed database, so in WAL mode it also holds the pages
+// still in the -wal file: the main file alone can be much smaller. Without
+// DatabaseSize, the main file plus the whole -wal file is an upper bound.
+func (m *Manager) databaseSize(ctx context.Context) (int64, bool) {
+	if m.opts.DatabaseSize != nil {
+		size, err := m.opts.DatabaseSize(ctx)
+		if err == nil {
+			return size, true
+		}
+		log.Printf("NEZHA>> backup: cannot read the database size, using the file sizes: %v", err)
+	}
+	if m.opts.DatabasePath == "" {
+		return 0, false
+	}
+	st, err := os.Stat(m.opts.DatabasePath)
+	if err != nil {
+		return 0, false
+	}
+	size := st.Size()
+	if wal, err := os.Stat(m.opts.DatabasePath + "-wal"); err == nil {
+		size += wal.Size()
+	}
+	return size, true
+}
+
+// lockDatabaseForSnapshot takes Options.DatabaseLock around the snapshot.
+// The snapshot copies the live database in one read transaction, so a
+// cleanup, compaction or maintenance rewriting the same SQLite file meanwhile
+// meets SQLite's busy timeout: whichever side asks for the lock then fails
+// with "database is locked" — the automatic service history cleanup silently
+// enough that only its job state and the log show it. Waiting serializes the
+// two instead. Apply already holds the lock when it takes the pre-restore
+// backup and passes held, so a restore does not deadlock on itself.
+func (m *Manager) lockDatabaseForSnapshot(ctx context.Context, held bool) (func(), error) {
+	lock := m.opts.DatabaseLock
+	if held || lock == nil {
+		return func() {}, nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, databaseLockWait)
+	defer cancel()
+	for {
+		if lock.TryLock() {
+			var once sync.Once
+			return func() { once.Do(lock.Unlock) }, nil
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ErrDatabaseBusy
+		case <-time.After(50 * time.Millisecond):
+		}
+	}
+}
+
+// runBackup takes the snapshot, encrypts it and uploads it. The caller holds
+// m.op; databaseLockHeld says whether it also holds Options.DatabaseLock.
+func (m *Manager) runBackup(ctx context.Context, name string, s Settings, databaseLockHeld bool) (BackupInfo, error) {
 	created, trigger, _ := ParseName(name)
 	st, err := m.storage(s)
 	if err != nil {
@@ -760,15 +845,33 @@ func (m *Manager) runBackup(ctx context.Context, name string, s Settings) (Backu
 	if s.Encryption == nil {
 		return BackupInfo{}, ErrPasswordNotSet
 	}
+	// Held from the size estimate (it reads the live database too) until the
+	// snapshot is written, and released before the upload so a slow transfer
+	// does not block the periodic maintenance.
+	unlockDatabase, err := m.lockDatabaseForSnapshot(ctx, databaseLockHeld)
+	if err != nil {
+		return BackupInfo{}, err
+	}
+	// The snapshot and the encrypted file (at most as large as the
+	// snapshot, it is compressed) live in DataDir until uploaded.
+	if size, ok := m.databaseSize(ctx); ok {
+		if err := m.EnsureSpace(2 * size); err != nil {
+			unlockDatabase()
+			return BackupInfo{}, err
+		}
+	}
 	tmp := filepath.Join(m.opts.DataDir, tmpDirName, name)
 	if err := os.MkdirAll(tmp, 0700); err != nil {
+		unlockDatabase()
 		return BackupInfo{}, err
 	}
 	defer os.RemoveAll(tmp)
 
 	dbPath := filepath.Join(tmp, FileDatabase)
-	if err := m.opts.Snapshot(ctx, dbPath); err != nil {
-		return BackupInfo{}, fmt.Errorf("database snapshot: %w", err)
+	snapErr := m.opts.Snapshot(ctx, dbPath)
+	unlockDatabase()
+	if snapErr != nil {
+		return BackupInfo{}, fmt.Errorf("database snapshot: %w", snapErr)
 	}
 	insp, err := inspectDatabase(dbPath)
 	if err != nil {
@@ -811,7 +914,7 @@ func (m *Manager) runBackup(ctx context.Context, name string, s Settings) (Backu
 		AuthKeyID: authKeyID(s.authKey()),
 	}
 	outPath := filepath.Join(tmp, name+FileExt)
-	sum, size, unpacked, err := writeBackupFile(outPath, header, s.Encryption.Recipient, manifest, sources, s.authKey())
+	sum, size, unpacked, err := writeBackupFile(outPath, header, s.Encryption.Recipient, manifest, sources, s.authKey(), m.EnsureSpace)
 	if err != nil {
 		return BackupInfo{}, err
 	}
@@ -836,18 +939,22 @@ func (m *Manager) runBackup(ctx context.Context, name string, s Settings) (Backu
 // tooLarge is the error of a backup that would exceed the size limit shared
 // by backup, download, upload and restore.
 func (m *Manager) tooLarge(n int64) error {
-	return fmt.Errorf("%w: %d bytes, the limit is %d bytes", ErrTooLarge, n, m.opts.MaxBackupBytes)
+	return tooLargeError(n, m.opts.MaxBackupBytes)
+}
+
+func tooLargeError(n, limit int64) error {
+	return fmt.Errorf("%w: %d bytes, the limit is %d MiB (%s)", ErrTooLarge, n, limit>>20, EnvMaxSizeMB)
 }
 
 // writeBackupFile returns the checksum and size of the file and the
 // unpacked size of its payload.
-func writeBackupFile(path string, h Header, recipient string, manifest *Manifest, sources map[string]string, authKey []byte) (string, int64, int64, error) {
+func writeBackupFile(path string, h Header, recipient string, manifest *Manifest, sources map[string]string, authKey []byte, space func(int64) error) (string, int64, int64, error) {
 	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600) // #nosec G304 -- dashboard temp dir
 	if err != nil {
 		return "", 0, 0, err
 	}
 	var unpacked int64
-	hw := newHashingWriter(f)
+	hw := newHashingWriter(guardSpace(f, space, 0))
 	w, err := encryptTo(hw, h, recipient)
 	if err == nil {
 		unpacked, err = writePayload(w, manifest, sources, authKey)

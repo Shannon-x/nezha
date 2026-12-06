@@ -40,17 +40,34 @@ func TestCrossDeviceMoveKeepsSourceUntilDestinationIsDurable(t *testing.T) {
 		return nil
 	}
 	t.Cleanup(func() { bootFault = nil })
-	require.ErrorIs(t, moveFile(src, dst), syncErr)
+	require.ErrorIs(t, moveFile(src, dst, nil), syncErr)
 	original, err := os.ReadFile(src)
 	require.NoError(t, err)
 	require.Equal(t, "original", string(original))
 
 	bootFault = nil
-	require.NoError(t, moveFile(src, dst))
+	require.NoError(t, moveFile(src, dst, nil))
 	require.NoFileExists(t, src)
 	moved, err := os.ReadFile(dst)
 	require.NoError(t, err)
 	require.Equal(t, original, moved)
+}
+
+func TestCrossDeviceRestoreChecksDestinationSpace(t *testing.T) {
+	srcDir := t.TempDir()
+	dstDir := otherFilesystem(t, srcDir)
+	src := filepath.Join(srcDir, "original")
+	dst := filepath.Join(dstDir, "copy")
+	require.NoError(t, os.WriteFile(src, []byte("data"), 0600))
+	probe := func(dir string) (int64, error) {
+		require.Equal(t, dstDir, dir)
+		return diskReserve + 3, nil
+	}
+	require.ErrorIs(t, moveFile(src, dst, probe), ErrInsufficientSpace)
+	require.FileExists(t, src)
+	require.NoFileExists(t, dst)
+	// A rename on the original mount needs no additional file space.
+	require.NoError(t, moveFile(src, src+".renamed", probe))
 }
 
 func TestRollbackAfterCrossDeviceSourceCannotBeRemoved(t *testing.T) {
@@ -65,7 +82,7 @@ func TestRollbackAfterCrossDeviceSourceCannotBeRemoved(t *testing.T) {
 	require.NoError(t, os.WriteFile(src, []byte("original"), 0600))
 	require.NoError(t, os.Chmod(srcDir, 0500))
 	t.Cleanup(func() { _ = os.Chmod(srcDir, 0700) })
-	require.Error(t, moveFile(src, kept))
+	require.Error(t, moveFile(src, kept, nil))
 	require.FileExists(t, kept)
 	boot := &Boot{dataDir: dataDir, state: &restoreState{Steps: []swapStep{{Path: src, Rollback: kept}}}}
 

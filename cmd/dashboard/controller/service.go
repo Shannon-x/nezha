@@ -1,7 +1,10 @@
 package controller
 
 import (
+	"context"
+	"database/sql"
 	"fmt"
+	"log"
 	"slices"
 	"strconv"
 	"strings"
@@ -183,7 +186,7 @@ func getServiceHistory(c *gin.Context) (*model.ServiceHistoryResponse, error) {
 
 	result, err := singleton.TSDBShared.QueryServiceHistory(serviceID, period)
 	if err != nil {
-		return nil, err
+		return nil, newGormError("%v", err)
 	}
 
 	serverMap := singleton.ServerShared.GetList()
@@ -202,65 +205,209 @@ func getServiceHistory(c *gin.Context) (*model.ServiceHistoryResponse, error) {
 	return response, nil
 }
 
-func queryServiceHistoryFromDB(c *gin.Context, serviceID uint64, period tsdb.QueryPeriod, response *model.ServiceHistoryResponse) (*model.ServiceHistoryResponse, error) {
+// SQLite stores IEEE 754 NaN as NULL and ±Inf as ±9e999; map them to 0.0 to
+// match model.FiniteStateValue and ServiceHistory.AfterFind.
+const (
+	// Timezone offsets are part of SQLite's timestamp text. Keep an indexable
+	// lower bound wide enough for every offset and compare the actual instants.
+	// Legacy malformed timestamps still contribute to the service summary.
+	historySinceSQL = "created_at >= datetime(?, '-14 hours', '-1 minute') AND COALESCE(julianday(created_at) >= julianday(?), 1)"
+
+	queryServiceHistoryBucketsSQL = `
+SELECT server_id,
+       (CAST(strftime('%s', created_at) AS INTEGER) / ?) * ? AS bucket,
+       COALESCE(SUM(CASE WHEN avg_delay IS NULL OR avg_delay >= 9e999 OR avg_delay <= -9e999 THEN 0.0 ELSE avg_delay END), 0.0) AS delay_sum,
+       COUNT(*) AS row_count,
+       COALESCE(SUM(up), 0) AS up_sum,
+       COALESCE(SUM(down), 0) AS down_sum
+FROM service_histories
+WHERE service_id = ? AND server_id != 0 AND ` + historySinceSQL + `
+GROUP BY server_id, bucket
+ORDER BY server_id, bucket`
+
+	queryServerServicesBucketsSQL = `
+SELECT service_id,
+       (CAST(strftime('%s', created_at) AS INTEGER) / ?) * ? AS bucket,
+       COALESCE(SUM(CASE WHEN avg_delay IS NULL OR avg_delay >= 9e999 OR avg_delay <= -9e999 THEN 0.0 ELSE avg_delay END), 0.0) AS delay_sum,
+       COUNT(*) AS row_count
+FROM service_histories
+WHERE server_id = ? AND ` + historySinceSQL + `
+GROUP BY service_id, bucket
+ORDER BY service_id, bucket`
+)
+
+type serviceHistoryBucket struct {
+	GroupID  uint64 // Server ID when querying a service, service ID when querying a server.
+	Bucket   sql.NullInt64
+	DelaySum float64
+	RowCount int64
+	UpSum    uint64
+	DownSum  uint64
+}
+
+// visitServiceHistoryBuckets reads per-server data in native service history mode
+// and after a TSDB fallback.
+// SQLite aggregates in its indexed query. Other drivers return native timestamps,
+// whose driver-specific timezone handling is preserved by bucketing them in Go.
+func visitServiceHistoryBuckets(ctx context.Context, id uint64, period tsdb.QueryPeriod, byService bool, visit func(serviceHistoryBucket)) error {
+	db := singleton.DB.WithContext(ctx)
 	since := time.Now().Add(-period.Duration())
-
-	var histories []model.ServiceHistory
-	if err := singleton.DB.Where("service_id = ? AND server_id != 0 AND created_at >= ?", serviceID, since).
-		Order("server_id, created_at").Find(&histories).Error; err != nil {
-		return nil, err
-	}
-
-	serverMap := singleton.ServerShared.GetList()
-	grouped := make(map[uint64][]model.ServiceHistory)
-	for _, h := range histories {
-		grouped[h.ServerID] = append(grouped[h.ServerID], h)
-	}
-
-	for serverID, records := range grouped {
-		server, ok := serverMap[serverID]
-		if !ok || !userCanViewServer(c, server) {
-			continue
+	interval := downsampleIntervalSeconds(period)
+	if db.Dialector.Name() == model.DBTypeSQLite {
+		query := queryServerServicesBucketsSQL
+		if byService {
+			query = queryServiceHistoryBucketsSQL
 		}
-		stats := model.ServerServiceStats{
-			ServerID:   serverID,
-			ServerName: server.Name,
+		rows, err := db.Raw(query, interval, interval, id, since, since).Rows()
+		if err != nil {
+			return err
 		}
-
-		var totalDelay float64
-		var totalUp, totalDown uint64
-		dps := make([]model.DataPoint, 0, len(records))
-		for _, r := range records {
-			status := uint8(1)
-			if r.Down > 0 && r.Up == 0 {
-				status = 0
+		defer rows.Close()
+		for rows.Next() {
+			var r serviceHistoryBucket
+			targets := []any{&r.GroupID, &r.Bucket, &r.DelaySum, &r.RowCount}
+			if byService {
+				targets = append(targets, &r.UpSum, &r.DownSum)
 			}
-			dps = append(dps, model.DataPoint{
-				Timestamp: r.CreatedAt.Unix() * 1000,
-				Delay:     r.AvgDelay,
-				Status:    status,
-			})
-			totalDelay += r.AvgDelay
-			totalUp += r.Up
-			totalDown += r.Down
+			if err := rows.Scan(targets...); err != nil {
+				return err
+			}
+			visit(r)
 		}
+		return rows.Err()
+	}
 
+	// Keep only the current bucket while streaming; an external database can
+	// be the fallback target when the VictoriaMetrics disk fills.
+	group, filter := "service_id", "server_id = ?"
+	if byService {
+		group, filter = "server_id", "service_id = ? AND server_id != 0"
+	}
+	rows, err := db.Model(&model.ServiceHistory{}).
+		Select(group+", created_at, avg_delay, COALESCE(up, 0), COALESCE(down, 0)").
+		Where(filter, id).Where("created_at >= ?", since).
+		Order(group + ", created_at").Rows()
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	var r serviceHistoryBucket
+	for rows.Next() {
+		var groupID, up, down uint64
+		var createdAt time.Time
+		var delay sql.NullFloat64
+		if err := rows.Scan(&groupID, &createdAt, &delay, &up, &down); err != nil {
+			return err
+		}
+		bucket := createdAt.Unix() / interval * interval
+		if r.RowCount == 0 || r.GroupID != groupID || r.Bucket.Int64 != bucket {
+			if r.RowCount > 0 {
+				visit(r)
+			}
+			r = serviceHistoryBucket{GroupID: groupID, Bucket: sql.NullInt64{Int64: bucket, Valid: true}}
+		}
+		r.RowCount++
+		r.DelaySum += model.FiniteStateValue(delay.Float64)
+		r.UpSum += up
+		r.DownSum += down
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	if r.RowCount > 0 {
+		visit(r)
+	}
+	return nil
+}
+
+func downsampleIntervalSeconds(period tsdb.QueryPeriod) int64 {
+	secs := int64(period.DownsampleInterval() / time.Second)
+	if secs <= 0 {
+		return int64(tsdb.Period1Day.DownsampleInterval() / time.Second)
+	}
+	return secs
+}
+
+func queryServiceHistoryFromDB(c *gin.Context, serviceID uint64, period tsdb.QueryPeriod, response *model.ServiceHistoryResponse) (*model.ServiceHistoryResponse, error) {
+	serverMap := singleton.ServerShared.GetList()
+	type serverAccum struct {
+		serverName string
+		totalDelay float64
+		totalRows  int64
+		totalUp    uint64
+		totalDown  uint64
+		dps        []model.DataPoint
+	}
+	var order []uint64
+	accums := make(map[uint64]*serverAccum)
+	var invalidRows int64
+
+	err := visitServiceHistoryBuckets(c.Request.Context(), serviceID, period, true, func(r serviceHistoryBucket) {
+		acc, ok := accums[r.GroupID]
+		if !ok {
+			server, exists := serverMap[r.GroupID]
+			if !exists || !userCanViewServer(c, server) {
+				return
+			}
+			acc = &serverAccum{serverName: server.Name}
+			accums[r.GroupID] = acc
+			order = append(order, r.GroupID)
+		}
+		acc.totalDelay += r.DelaySum
+		acc.totalRows += r.RowCount
+		acc.totalUp += r.UpSum
+		acc.totalDown += r.DownSum
+
+		if !r.Bucket.Valid {
+			invalidRows += r.RowCount
+			return
+		}
+		var delay float64
+		if r.RowCount > 0 {
+			delay = model.FiniteStateValue(r.DelaySum / float64(r.RowCount))
+		}
+		status := uint8(0)
+		if (r.UpSum == 0 && r.DownSum == 0) || r.UpSum > r.DownSum {
+			status = 1
+		}
+		acc.dps = append(acc.dps, model.DataPoint{
+			Timestamp: r.Bucket.Int64 * 1000,
+			Delay:     delay,
+			Status:    status,
+		})
+	})
+	if err != nil {
+		return nil, newGormError("%v", err)
+	}
+	if invalidRows > 0 {
+		log.Printf("NEZHA>> service %d history skipped %d rows with unparseable created_at", serviceID, invalidRows)
+	}
+
+	for _, serverID := range order {
+		acc := accums[serverID]
 		var avgDelay float64
-		if len(records) > 0 {
-			avgDelay = totalDelay / float64(len(records))
+		if acc.totalRows > 0 {
+			avgDelay = model.FiniteStateValue(acc.totalDelay / float64(acc.totalRows))
 		}
 		var upPercent float32
-		if totalUp+totalDown > 0 {
-			upPercent = float32(totalUp) / float32(totalUp+totalDown) * 100
+		if acc.totalUp+acc.totalDown > 0 {
+			upPercent = float32(acc.totalUp) / float32(acc.totalUp+acc.totalDown) * 100
 		}
-		stats.Stats = model.ServiceHistorySummary{
-			AvgDelay:   avgDelay,
-			UpPercent:  upPercent,
-			TotalUp:    totalUp,
-			TotalDown:  totalDown,
-			DataPoints: dps,
+		dps := acc.dps
+		if dps == nil {
+			dps = make([]model.DataPoint, 0)
 		}
-		response.Servers = append(response.Servers, stats)
+		response.Servers = append(response.Servers, model.ServerServiceStats{
+			ServerID:   serverID,
+			ServerName: acc.serverName,
+			Stats: model.ServiceHistorySummary{
+				AvgDelay:   avgDelay,
+				UpPercent:  upPercent,
+				TotalUp:    acc.totalUp,
+				TotalDown:  acc.totalDown,
+				DataPoints: dps,
+			},
+		})
 	}
 
 	return response, nil
@@ -316,12 +463,12 @@ func listServerServices(c *gin.Context) ([]*model.ServiceInfos, error) {
 	var result []*model.ServiceInfos
 
 	if !singleton.TSDBEnabled() {
-		return queryServerServicesFromDB(serverID, server.Name, period, services)
+		return queryServerServicesFromDB(c.Request.Context(), serverID, server.Name, period, services)
 	}
 
 	historyResults, err := singleton.TSDBShared.QueryServiceHistoryByServerID(serverID, period)
 	if err != nil {
-		return nil, err
+		return nil, newGormError("%v", err)
 	}
 
 	for _, service := range services {
@@ -363,18 +510,36 @@ func listServerServices(c *gin.Context) ([]*model.ServiceInfos, error) {
 	return result, nil
 }
 
-func queryServerServicesFromDB(serverID uint64, serverName string, period tsdb.QueryPeriod, services []*model.Service) ([]*model.ServiceInfos, error) {
-	since := time.Now().Add(-period.Duration())
-
-	var histories []model.ServiceHistory
-	if err := singleton.DB.Where("server_id = ? AND created_at >= ?", serverID, since).
-		Order("service_id, created_at").Find(&histories).Error; err != nil {
-		return nil, err
+func queryServerServicesFromDB(ctx context.Context, serverID uint64, serverName string, period tsdb.QueryPeriod, services []*model.Service) ([]*model.ServiceInfos, error) {
+	if len(services) == 0 {
+		return nil, nil
 	}
+	type serviceBucket struct {
+		tsMs  int64
+		delay float64
+	}
+	grouped := make(map[uint64][]serviceBucket)
+	var invalidRows int64
 
-	grouped := make(map[uint64][]model.ServiceHistory)
-	for _, h := range histories {
-		grouped[h.ServiceID] = append(grouped[h.ServiceID], h)
+	err := visitServiceHistoryBuckets(ctx, serverID, period, false, func(r serviceHistoryBucket) {
+		if !r.Bucket.Valid {
+			invalidRows += r.RowCount
+			return
+		}
+		var delay float64
+		if r.RowCount > 0 {
+			delay = model.FiniteStateValue(r.DelaySum / float64(r.RowCount))
+		}
+		grouped[r.GroupID] = append(grouped[r.GroupID], serviceBucket{
+			tsMs:  r.Bucket.Int64 * 1000,
+			delay: delay,
+		})
+	})
+	if err != nil {
+		return nil, newGormError("%v", err)
+	}
+	if invalidRows > 0 {
+		log.Printf("NEZHA>> server %d service history skipped %d rows with unparseable created_at", serverID, invalidRows)
 	}
 
 	var result []*model.ServiceInfos
@@ -400,13 +565,13 @@ func queryServerServicesFromDB(serverID uint64, serverName string, period tsdb.Q
 			ServiceName:  service.Name,
 			ServerName:   serverName,
 			DisplayIndex: service.DisplayIndex,
-			CreatedAt:    make([]int64, 0, len(records)),
-			AvgDelay:     make([]float64, 0, len(records)),
+			CreatedAt:    make([]int64, len(records)),
+			AvgDelay:     make([]float64, len(records)),
 		}
 
-		for _, r := range records {
-			infos.CreatedAt = append(infos.CreatedAt, r.CreatedAt.Truncate(time.Minute).Unix()*1000)
-			infos.AvgDelay = append(infos.AvgDelay, r.AvgDelay)
+		for i, r := range records {
+			infos.CreatedAt[i] = r.tsMs
+			infos.AvgDelay[i] = r.delay
 		}
 
 		result = append(result, infos)
@@ -514,6 +679,11 @@ func createService(c *gin.Context) (uint64, error) {
 	m.RecoverTriggerTasks = mf.RecoverTriggerTasks
 	m.FailTriggerTasks = mf.FailTriggerTasks
 
+	// Before normalization, which drops unknown task IDs and so let them
+	// through while another user's were refused.
+	if err := checkTriggerTaskReferences(c, nil, m.FailTriggerTasks, m.RecoverTriggerTasks); err != nil {
+		return 0, err
+	}
 	normalizeServiceReferences(&m)
 	if err := validateServers(c, &m); err != nil {
 		return 0, err
@@ -569,12 +739,14 @@ func updateService(c *gin.Context) (any, error) {
 
 	var m model.Service
 	if err := singleton.DB.First(&m, id).Error; err != nil {
-		return nil, singleton.Localizer.ErrorT("service id %d does not exist", id)
+		return nil, missingResourceError(c, singleton.Localizer.ErrorT("service id %d does not exist", id))
 	}
 
 	if !m.HasPermission(c) {
 		return nil, singleton.Localizer.ErrorT("permission denied")
 	}
+	// Trigger tasks deleted since they were stored stay accepted.
+	storedTriggerTasks := slices.Concat(m.FailTriggerTasks, m.RecoverTriggerTasks)
 
 	m.Name = mf.Name
 	m.Target = strings.TrimSpace(mf.Target)
@@ -593,6 +765,11 @@ func updateService(c *gin.Context) (any, error) {
 	m.RecoverTriggerTasks = mf.RecoverTriggerTasks
 	m.FailTriggerTasks = mf.FailTriggerTasks
 
+	// Before normalization, which drops unknown task IDs and so let them
+	// through while another user's were refused.
+	if err := checkTriggerTaskReferences(c, storedTriggerTasks, m.FailTriggerTasks, m.RecoverTriggerTasks); err != nil {
+		return 0, err
+	}
 	normalizeServiceReferences(&m)
 	if err := validateServers(c, &m); err != nil {
 		return 0, err

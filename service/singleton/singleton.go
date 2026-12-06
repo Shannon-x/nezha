@@ -1,6 +1,7 @@
 package singleton
 
 import (
+	"context"
 	_ "embed"
 	"fmt"
 	"iter"
@@ -147,17 +148,30 @@ func InitDB(dbConfig model.DatabaseConfig) error {
 			sqlDB.SetConnMaxIdleTime(5 * time.Minute)
 		}
 	}
+	if usesSQLite() {
+		if err := enableIncrementalVacuumOnNewDB(context.Background()); err != nil {
+			log.Printf("NEZHA>> SQLite: could not enable incremental auto_vacuum on the new database: %v", err)
+		}
+	}
+	// Editing or deleting a service also prunes its old history, even when
+	// SQL metrics or VictoriaMetrics is active. Keep that table in all modes.
+	// Rebuild an existing table's indexes only when its chart queries are used.
+	if !DB.Migrator().HasTable(&model.ServiceHistory{}) {
+		if err := DB.AutoMigrate(&model.ServiceHistory{}); err != nil {
+			return fmt.Errorf("create service history: %w", err)
+		}
+	}
 	migrateServiceVisibility := model.NeedsServiceHideForGuestMigration(DB)
 	// Tokens issued before api_tokens.user_version existed inherit the owner's
 	// current version, so an upgrade keeps them valid until the next credential change.
 	backfillAPITokenUserVersion := DB.Migrator().HasTable(&model.APIToken{}) && !DB.Migrator().HasColumn(&model.APIToken{}, "user_version")
 	err = DB.AutoMigrate(model.Server{}, model.User{}, model.ServerGroup{}, model.NotificationGroup{},
 		model.Notification{}, model.AlertRule{}, model.Service{}, model.NotificationGroupNotification{},
-		model.ServiceHistory{}, model.Cron{}, model.Transfer{}, model.ServerGroupServer{},
+		model.Cron{}, model.Transfer{}, model.ServerGroupServer{},
 		model.NAT{}, model.DDNSProfile{}, model.NotificationGroupNotification{},
 		model.WAF{}, model.Oauth2Bind{}, model.ServerTransfer{}, model.JWTSession{},
 		model.APIToken{}, model.MCPAuditLog{}, model.OnlineSession{},
-		model.MCPOAuthClient{}, model.MCPOAuthCode{}, model.MCPOAuthGrant{})
+		model.MCPOAuthClient{}, model.MCPOAuthCode{}, model.MCPOAuthGrant{}, model.ServerSnapshot{})
 	if err != nil {
 		return fmt.Errorf("failed to auto-migrate database: %w", err)
 	}
@@ -230,7 +244,6 @@ func RecordTransferHourlyUsage(servers ...*model.Server) {
 	now := time.Now()
 	nowTrimSeconds := time.Date(now.Year(), now.Month(), now.Day(), now.Hour(), 0, 0, 0, now.Location())
 
-	var txs []model.Transfer
 	var slist iter.Seq[*model.Server]
 	if len(servers) > 0 {
 		slist = slices.Values(servers)
@@ -238,24 +251,92 @@ func RecordTransferHourlyUsage(servers ...*model.Server) {
 		slist = utils.Seq2To1(ServerShared.Range)
 	}
 
+	// Serialized with snapshot writes and Agent restarts: the transfer
+	// snapshots in memory only move on once the traffic up to them is recorded,
+	// and nothing persists them in between.
+	transferBaselineMu.Lock()
+	defer transferBaselineMu.Unlock()
+
+	var records []hourlyRecord
 	for server := range slist {
-		_, _, deltaIn, deltaOut := server.TransferDeltaAndAdvance()
-		tx := model.Transfer{
-			ServerID: server.ID,
-			In:       deltaIn,
-			Out:      deltaOut,
-		}
-		if tx.In == 0 && tx.Out == 0 {
+		advance, runtime, ok := server.PeekTransferAdvance()
+		if !ok {
 			continue
 		}
-		tx.CreatedAt = nowTrimSeconds
-		txs = append(txs, tx)
+		moved := advance.PrevIn != advance.In || advance.PrevOut != advance.Out
+		if !moved && runtime.Revision == 0 {
+			continue
+		}
+		// The moved transfer snapshots are persisted with the traffic they
+		// account for: restoring older ones would record it again.
+		runtime.Revision = model.NextServerSnapshotRevision()
+		record := hourlyRecord{server: server, advance: advance, snapshot: buildServerSnapshot(server.ID, runtime)}
+		if advance.DeltaIn != 0 || advance.DeltaOut != 0 {
+			record.transfer = &model.Transfer{Common: model.Common{CreatedAt: nowTrimSeconds}, ServerID: server.ID, In: advance.DeltaIn, Out: advance.DeltaOut}
+		}
+		records = append(records, record)
 	}
-
-	if len(txs) == 0 {
+	if len(records) == 0 {
 		return
 	}
-	log.Printf("NEZHA>> Saved traffic metrics to database. Affected %d row(s), Error: %v", len(txs), DB.Create(txs).Error)
+
+	// One transaction for all servers; if it fails, one per server, so that a
+	// server whose record cannot be written does not hold back the others.
+	saved, err := records, writeHourlyRecords(records)
+	if err != nil {
+		log.Printf("NEZHA>> Failed to save traffic metrics in one batch, saving them per server: %v", err)
+		saved = nil
+		for _, record := range records {
+			if err := writeHourlyRecords([]hourlyRecord{record}); err != nil {
+				log.Printf("NEZHA>> Failed to save traffic metrics of server %d: %v", record.server.ID, err)
+				continue
+			}
+			saved = append(saved, record)
+		}
+	}
+	transfers := 0
+	for _, record := range saved {
+		// Later snapshot writes must carry a newer revision than the one just
+		// written, even where the snapshots did not move.
+		if !record.server.ApplyTransferAdvance(record.advance) {
+			record.server.TouchSnapshot()
+		}
+		if record.transfer != nil {
+			transfers++
+		}
+	}
+	// What was not saved did not move: the next record includes it.
+	if transfers > 0 || len(saved) < len(records) {
+		log.Printf("NEZHA>> Saved traffic metrics to database. Affected %d row(s), %d server(s) failed", transfers, len(records)-len(saved))
+	}
+}
+
+// hourlyRecord is the traffic of a server since its transfer snapshots and the
+// snapshot that moves them, written together.
+type hourlyRecord struct {
+	server   *model.Server
+	advance  model.TransferAdvance
+	transfer *model.Transfer
+	snapshot model.ServerSnapshot
+}
+
+func writeHourlyRecords(records []hourlyRecord) error {
+	var transfers []model.Transfer
+	snapshots := make([]model.ServerSnapshot, 0, len(records))
+	for _, record := range records {
+		if record.transfer != nil {
+			transfers = append(transfers, *record.transfer)
+		}
+		snapshots = append(snapshots, record.snapshot)
+	}
+	return DB.Transaction(func(db *gorm.DB) error {
+		if len(transfers) > 0 {
+			if err := db.Create(transfers).Error; err != nil {
+				return err
+			}
+		}
+		return upsertServerSnapshots(db, snapshots)
+	})
 }
 
 func PersistTransfer(transfer model.Transfer) error {
@@ -281,10 +362,11 @@ func CleanMonitorHistory() {
 	if err := DB.Where("created_at < ?", time.Now().AddDate(0, 0, -90)).Delete(&model.MCPAuditLog{}).Error; err != nil {
 		log.Printf("NEZHA>> audit retention cleanup: %v", err)
 	}
-	thirtyDaysAgo := time.Now().AddDate(0, 0, -30)
-	oneDayAgo := time.Now().AddDate(0, 0, -1)
-
-	if !TSDBEnabled() {
+	// SQLite fallback history uses the configured automatic cleanup. Keep the
+	// existing retention for external databases when the VM store is unavailable.
+	if !usesSQLite() && !TSDBEnabled() {
+		thirtyDaysAgo := time.Now().AddDate(0, 0, -30)
+		oneDayAgo := time.Now().AddDate(0, 0, -1)
 		// 仅在未启用 TSDB 时清理 ServiceHistory 表
 		// 清理已被删除的服务的监控记录 + 超过30天的记录
 		DB.Unscoped().Where("created_at < ? OR service_id NOT IN (SELECT id FROM services)", thirtyDaysAgo).Delete(&model.ServiceHistory{})

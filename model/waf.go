@@ -7,6 +7,7 @@ import (
 
 	"github.com/nezhahq/nezha/pkg/utils"
 	"gorm.io/gorm"
+	"gorm.io/gorm/schema"
 )
 
 const (
@@ -33,8 +34,19 @@ type WAFApiMock struct {
 	Count           uint64 `json:"count,omitempty"`
 }
 
+// PostgreSQL stores the same 16 address bytes in bytea. The other drivers
+// retain the existing fixed-width primary key used by deployed dashboards.
+type wafIP []byte
+
+func (wafIP) GormDBDataType(db *gorm.DB, _ *schema.Field) string {
+	if db.Dialector.Name() == DBTypePostgres {
+		return "bytea"
+	}
+	return "binary(16)"
+}
+
 type WAF struct {
-	IP              []byte `gorm:"type:binary(16);primaryKey" json:"ip,omitempty"`
+	IP              wafIP  `gorm:"primaryKey" json:"ip,omitempty"`
 	BlockIdentifier int64  `gorm:"primaryKey" json:"block_identifier,omitempty"`
 	BlockReason     uint8  `json:"block_reason,omitempty"`
 	BlockTimestamp  uint64 `gorm:"index" json:"block_timestamp,omitempty"`

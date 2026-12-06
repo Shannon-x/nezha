@@ -379,7 +379,7 @@ func BootRestoreIn(dataDir, configPath, legacyDSN string, resolveDatabase func(s
 func moveOnce(src, dst string) error {
 	_, err := os.Lstat(src)
 	if err == nil {
-		return moveFile(src, dst)
+		return moveFile(src, dst, DiskFree)
 	}
 	if !os.IsNotExist(err) {
 		return err
@@ -656,7 +656,8 @@ func (b *Boot) rollback(cause error) error {
 			}
 			continue
 		}
-		if err := moveFile(step.Rollback, step.Path); err != nil {
+		// Rollback can use the reserve to put the original data back.
+		if err := moveFile(step.Rollback, step.Path, nil); err != nil {
 			// A cross-device copy can leave both files if the source was a
 			// mount point, or if the process stopped before unlinking it.
 			// When the original is already in place, keep it and sync its
@@ -717,7 +718,7 @@ func identicalRegularFiles(a, b string) bool {
 }
 
 // moveFile renames src to dst, copying when they are on different file systems.
-func moveFile(src, dst string) error {
+func moveFile(src, dst string, diskFree func(string) (int64, error)) error {
 	err := os.Rename(src, dst)
 	// MoveFileEx on Windows reports ERROR_NOT_SAME_DEVICE (17).
 	const windowsNotSameDevice = syscall.Errno(17)
@@ -729,6 +730,22 @@ func moveFile(src, dst string) error {
 		return err
 	}
 	defer in.Close()
+	// A cross-device copy allocates space on the destination mount. The
+	// staged files, rollback directory and live SQLite file can each be
+	// on a different filesystem.
+	var check func(int64) error
+	var size int64
+	if diskFree != nil {
+		st, err := in.Stat()
+		if err != nil {
+			return err
+		}
+		size = st.Size()
+		check = func(n int64) error { return ensureSpace(filepath.Dir(dst), n, diskFree) }
+		if err := check(size); err != nil {
+			return err
+		}
+	}
 	// Copy to a temporary name next to dst and rename it into place, so an
 	// interrupted copy never leaves a truncated file at dst.
 	tmp := dst + ".nezha-tmp"
@@ -736,7 +753,7 @@ func moveFile(src, dst string) error {
 	if err != nil {
 		return err
 	}
-	_, err = io.Copy(out, in)
+	_, err = io.Copy(guardSpace(out, check, size), in)
 	if err == nil {
 		err = out.Sync()
 	}

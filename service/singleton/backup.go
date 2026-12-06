@@ -25,28 +25,50 @@ func InitBackup(configPath, dbDSN string) error {
 		log.Println("NEZHA>> backup: disabled, backups require a file-backed SQLite database")
 		return nil
 	}
-	dataDir := backup.DashboardDataDir(configPath)
-	m, err := backup.NewManager(backup.Options{
-		DataDir:      dataDir,
-		ConfigPath:   configPath,
-		DatabasePath: dbPath,
-		SettingsPath: filepath.Join(dataDir, backup.SettingsFileName),
-		Version:      Version,
-		Snapshot:     snapshotDatabase,
-		CronParser:   newCronSpecParser(),
-		Location:     Loc,
-		Restart: func() {
-			if RequestRestart != nil {
-				RequestRestart()
-			}
-		},
-	})
+	m, err := backup.NewManager(backupOptions(configPath, dbPath))
 	if err != nil {
 		log.Printf("NEZHA>> backup: disabled: %v", err)
 		return nil
 	}
 	BackupShared = m
 	return nil
+}
+
+func backupOptions(configPath, dbPath string) backup.Options {
+	dataDir := backup.DashboardDataDir(configPath)
+	return backup.Options{
+		DataDir:        dataDir,
+		SettingsPath:   filepath.Join(dataDir, backup.SettingsFileName),
+		DatabasePath:   dbPath,
+		ConfigPath:     configPath,
+		Version:        Version,
+		DatabaseSize:   logicalDatabaseSize,
+		Snapshot:       snapshotDatabase,
+		CronParser:     newCronSpecParser(),
+		Location:       Loc,
+		MaxBackupBytes: backup.MaxBytesFromEnv(),
+		Restart: func() {
+			if RequestRestart != nil {
+				RequestRestart()
+			}
+		},
+		// A restore and the history cleanup or VACUUM exclude each other.
+		DatabaseLock: &dbMaintenanceMu,
+	}
+}
+
+// logicalDatabaseSize is the size of the committed database, including the
+// pages a write-ahead log holds: the upper bound of a VACUUM INTO copy.
+func logicalDatabaseSize(ctx context.Context) (int64, error) {
+	var pageSize, pageCount int64
+	db := DB.WithContext(ctx)
+	if err := db.Raw("PRAGMA page_size").Row().Scan(&pageSize); err != nil {
+		return 0, err
+	}
+	if err := db.Raw("PRAGMA page_count").Row().Scan(&pageCount); err != nil {
+		return 0, err
+	}
+	return pageSize * pageCount, nil
 }
 
 // snapshotDatabase writes a consistent copy of the live database to dst.

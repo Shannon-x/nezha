@@ -25,6 +25,12 @@ RUN CGO_ENABLED=1 go build -v -ldflags="-s -w" -o dashboard ./cmd/dashboard
 # Final stage
 FROM debian:bookworm-slim
 
+LABEL org.opencontainers.image.title="nezha"
+LABEL org.opencontainers.image.description="Self-hosted, lightweight server and website monitoring and O&M tool"
+LABEL org.opencontainers.image.url="https://github.com/Shannon-x/nezha"
+LABEL org.opencontainers.image.source="https://github.com/Shannon-x/nezha"
+LABEL org.opencontainers.image.licenses="WTFPL"
+
 RUN apt-get update && apt-get install -y ca-certificates tzdata && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /dashboard

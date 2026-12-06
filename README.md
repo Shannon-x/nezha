@@ -105,9 +105,24 @@ database:
 | `NZ_DATABASE_SSLMODE` | SSL 模式 (PostgreSQL) | `disable`, `require` |
 | `NZ_DATABASE_PATH` | SQLite 文件路径 | `data/sqlite.db` |
 
+### SQLite 空间与服务监控历史
+
+管理员可在「设置 → 数据库」查看 SQLite 文件大小、可回收空间，并选择在线压缩或重启时压缩。默认的 SQL 指标存储继续使用 `tsdb.retention_days` 控制服务及主机指标的保留时间。
+
+如果主库是 SQLite，并希望在面板中按天清理服务探测历史，可在 `config.yaml` 中选择上游的原生历史存储，然后重启面板：
+
+```yaml
+tsdb:
+  type: sqlite
+```
+
+在此模式下，数据库页面支持预估清理量和手动清理。自动清理默认关闭，可设置保留 7 至 3650 天；用于可用率图表的 15 分钟汇总至少保留 30 天。切换存储只影响之后写入的数据，已有指标仍在原存储中。需要 CPU、内存等主机历史曲线的部署应使用 SQL 或 VictoriaMetrics 指标存储。
+
 ### 面板备份与恢复
 
 使用文件型 SQLite 时，管理员可以在面板中创建加密备份，保存到兼容 S3 的存储并按需恢复。使用默认 SQL 指标存储时，监控历史随 SQLite 一起备份和恢复。使用 VictoriaMetrics 时，其数据目录需要单独备份。
+
+单个备份默认上限为 1 GiB。可给面板进程设置 `NZ_BACKUP_MAX_SIZE_MB` 后重启，单位为 MiB，允许范围为 64 至 65536。例如 `NZ_BACKUP_MAX_SIZE_MB=4096` 将上限设为 4 GiB。
 
 如果备份包含面板配置，恢复时会检查它指向的 SQLite 文件和 `security` 开关。两者都与本机配置一致时才会替换数据。
 

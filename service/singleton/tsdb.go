@@ -1,9 +1,12 @@
 package singleton
 
 import (
+	"context"
 	"errors"
 	"log"
 	"time"
+
+	"gorm.io/gorm"
 
 	"github.com/nezhahq/nezha/model"
 	"github.com/nezhahq/nezha/pkg/tsdb"
@@ -16,11 +19,22 @@ var openTSDB = tsdb.Open
 
 // InitTSDB 初始化 TSDB
 // 策略：
+//   - tsdb.type = "sqlite" → 原生 SQLite 服务历史
 //   - tsdb.type = "vm" 且 data_path 非空 → VictoriaMetrics 模式
 //   - tsdb.type = "sql" 或未配置（默认） → SQL 模式（自动使用已连接的数据库）
 //   - 这意味着只要配置了 NZ_DATABASE_TYPE=mysql，TSDB 会自动存储到 MySQL
 func InitTSDB() error {
 	tsdbType := Conf.TSDB.Type
+	if tsdbType == model.TSDBTypeSQLite {
+		if !usesSQLite() {
+			return errors.New("tsdb.type sqlite requires a SQLite dashboard database")
+		}
+		// The native service-history writer and chart queries run when there is
+		// no separate metrics store.
+		TSDBShared = nil
+		log.Println("NEZHA>> Using native SQLite service history")
+		return migrateServiceHistory()
+	}
 
 	// 构建通用配置
 	config := &tsdb.Config{
@@ -78,8 +92,12 @@ func initVMStore(config *tsdb.Config) error {
 	db, err := openTSDB(config)
 	if err != nil {
 		if errors.Is(err, tsdb.ErrDiskFull) {
-			// service_histories 表已在 InitDB 中迁移，可直接作为回退存储。
 			log.Printf("NEZHA>> Warning: TSDB is unavailable because its disk is full; dashboard and alerts will continue without TSDB writes: %v", err)
+			if DB != nil {
+				if err := migrateServiceHistory(); err != nil {
+					log.Printf("NEZHA>> Warning: failed to prepare service history fallback: %v", err)
+				}
+			}
 			return nil
 		}
 		return err
@@ -89,7 +107,33 @@ func initVMStore(config *tsdb.Config) error {
 	return nil
 }
 
-// TSDBEnabled 检查 TSDB 是否启用
+// migrateServiceHistory replaces the old composite index used by native or
+// fallback history queries. On SQLite a single transaction lets the two
+// replacement indexes reuse freed pages and restores the old index on error.
+func migrateServiceHistory() error {
+	// Network databases may commit DDL implicitly. Install the replacements
+	// before dropping the old index so a failed migration remains usable.
+	if !usesSQLite() {
+		if err := DB.AutoMigrate(&model.ServiceHistory{}); err != nil {
+			return err
+		}
+		m := DB.Migrator()
+		if m.HasIndex(&model.ServiceHistory{}, model.LegacyServiceHistoryCompositeIndex) {
+			return m.DropIndex(&model.ServiceHistory{}, model.LegacyServiceHistoryCompositeIndex)
+		}
+		return nil
+	}
+	return DB.Transaction(func(tx *gorm.DB) error {
+		m := tx.Migrator()
+		if m.HasTable(&model.ServiceHistory{}) && m.HasIndex(&model.ServiceHistory{}, model.LegacyServiceHistoryCompositeIndex) {
+			if err := m.DropIndex(&model.ServiceHistory{}, model.LegacyServiceHistoryCompositeIndex); err != nil {
+				return err
+			}
+		}
+		return tx.AutoMigrate(model.ServiceHistory{})
+	})
+}
+
 func TSDBEnabled() bool {
 	if TSDBShared == nil {
 		return false
@@ -111,35 +155,59 @@ func CloseTSDB() {
 // PerformMaintenance 执行系统维护：按数据库方言收缩存储 + 触发 TSDB retention
 //
 // 关于不同数据库的压缩策略：
-//   - SQLite: VACUUM 重写整个文件，单进程独占
+//   - SQLite: 按空闲页与回收耗时选择增量或整库回收
 //   - MySQL InnoDB: DELETE 不会归还 .ibd 文件空间，需要 OPTIMIZE TABLE（等价于
 //     ALTER TABLE ... FORCE）来重建表回收磁盘。Online DDL 5.6+ 允许并发 DML，
 //     但首次跑大表会持有 MDL 较长时间，请放在维护窗口。
 //   - PostgreSQL: VACUUM (ANALYZE) 不重写 relation，仅回收死元组到 freespace map；
 //     如需把磁盘归还 OS，需要人工跑 VACUUM FULL（持表锁），不在自动化范围。
 //   - SQLServer: DBCC SHRINKFILE 风险较高，留给 DBA 手工评估。
-var maintenanceTables = []string{"tsdb_service_metrics", "tsdb_server_metrics", "transfers"}
+func maintenanceTables() []string {
+	if _, ok := TSDBShared.(*tsdb.SQLStore); ok {
+		return []string{"tsdb_service_metrics", "tsdb_server_metrics", "transfers"}
+	}
+	return []string{"transfers"}
+}
 
-func PerformMaintenance() {
+// StartMaintenance starts user-requested maintenance after acquiring the same
+// lock as scheduled maintenance, cleanup, compaction and restore.
+func StartMaintenance() error {
+	if !dbMaintenanceMu.TryLock() {
+		return ErrDatabaseBusy
+	}
+	go performMaintenanceLocked()
+	return nil
+}
+
+func PerformMaintenance() error {
+	if !dbMaintenanceMu.TryLock() {
+		return ErrDatabaseBusy
+	}
+	performMaintenanceLocked()
+	return nil
+}
+
+func performMaintenanceLocked() {
+	defer dbMaintenanceMu.Unlock()
 	log.Println("NEZHA>> Starting system maintenance...")
 
+	// Expire metrics first so this maintenance can reclaim the freed pages.
+	if TSDBEnabled() {
+		TSDBShared.Maintenance()
+	}
 	if DB != nil {
-		switch Conf.Database.Type {
-		case model.DBTypeSQLite, "":
-			runMaintenanceSQL("SQLite VACUUM", "VACUUM")
+		switch DB.Dialector.Name() {
+		case model.DBTypeSQLite:
+			maintainSQLite(context.Background())
 		case model.DBTypeMySQL:
-			for _, t := range maintenanceTables {
+			for _, t := range maintenanceTables() {
 				runMaintenanceSQL("MySQL OPTIMIZE "+t, "OPTIMIZE TABLE `"+t+"`")
 			}
 		case model.DBTypePostgres:
-			for _, t := range maintenanceTables {
+			for _, t := range maintenanceTables() {
 				runMaintenanceSQL("PG VACUUM "+t, "VACUUM (ANALYZE) "+t)
 			}
 		}
-	}
-
-	if TSDBEnabled() {
-		TSDBShared.Maintenance()
 	}
 
 	log.Println("NEZHA>> System maintenance completed")

@@ -71,6 +71,10 @@ func createDDNS(c *gin.Context) (uint64, error) {
 		return 0, singleton.Localizer.ErrorT("the retry count must be an integer between 1 and 10")
 	}
 
+	if err := validateDDNSProvider(df.Provider); err != nil {
+		return 0, err
+	}
+
 	p.UserID = getUid(c)
 	p.Name = df.Name
 	enableIPv4 := df.EnableIPv4
@@ -132,12 +136,16 @@ func updateDDNS(c *gin.Context) (any, error) {
 		return nil, singleton.Localizer.ErrorT("the retry count must be an integer between 1 and 10")
 	}
 
+	if err := validateDDNSProvider(df.Provider); err != nil {
+		return nil, err
+	}
+
 	ddnsWriteMu.Lock()
 	defer ddnsWriteMu.Unlock()
 
 	var p model.DDNSProfile
 	if err = singleton.DB.First(&p, id).Error; err != nil {
-		return nil, singleton.Localizer.ErrorT("profile id %d does not exist", id)
+		return nil, missingResourceError(c, singleton.Localizer.ErrorT("profile id %d does not exist", id))
 	}
 
 	if !p.HasPermission(c) {
@@ -223,6 +231,17 @@ func batchDeleteDDNS(c *gin.Context) (any, error) {
 
 	singleton.DDNSShared.Delete(ddnsConfigs)
 	return nil, nil
+}
+
+// validateDDNSProvider rejects a provider the dashboard cannot run, which
+// would otherwise only surface as a failed DDNS update later on. Profiles
+// stored before this check keep loading as they are; they only have to name a
+// supported provider when they are saved again.
+func validateDDNSProvider(provider string) error {
+	if !slices.Contains(model.ProviderList[:], provider) {
+		return singleton.Localizer.ErrorT("unsupported DDNS provider")
+	}
+	return nil
 }
 
 // List DDNS Providers
