@@ -514,7 +514,11 @@ func TestServerServiceHistoryIncludesOnlyPingMonitors(t *testing.T) {
 		db   *tsdb.TSDB
 	}{{"SQLite", nil}, {"TSDB", tsdbInst}} {
 		t.Run(backend.name, func(t *testing.T) {
-			singleton.TSDBShared = backend.db
+			// TSDBShared is an interface; assigning a typed nil would select the TSDB path.
+			singleton.TSDBShared = nil
+			if backend.db != nil {
+				singleton.TSDBShared = backend.db
+			}
 			history, err := listServerServices(newHistoryGinContext(1, "1d", member))
 			require.NoError(t, err)
 			var ids []uint64
