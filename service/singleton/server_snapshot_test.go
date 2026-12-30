@@ -129,8 +129,8 @@ func TestServerSnapshotRestoresLastKnownData(t *testing.T) {
 	reportHost(t, s, host)
 	lease := s.AttachStateStream(&fakeStateStream{})
 	reportState(t, lease, s, model.HostState{CPU: 12.5, MemUsed: 2 << 30, DiskUsed: 10 << 30, Uptime: 3600, Load1: 0.5, NetInTransfer: 100, NetOutTransfer: 50})
-	s.GeoIP = &model.GeoIP{IP: model.IP{IPv4Addr: "192.0.2.1"}, CountryCode: "de"}
-	require.True(t, s.SetCountryCode("de"))
+	_, changed := s.SwapGeoIP(model.GeoIP{IP: model.IP{IPv4Addr: "192.0.2.1"}, CountryCode: "de"})
+	require.True(t, changed)
 	ServerSnapshotShared.MarkDirty(s.ID)
 	ServerSnapshotShared.Flush(false)
 
@@ -150,8 +150,9 @@ func TestServerSnapshotRestoresLastKnownData(t *testing.T) {
 	require.Equal(t, uint64(100), runtime.State.NetInTransfer)
 	require.Equal(t, "de", restored.GeoIP.CountryCode)
 	require.Equal(t, "de", runtime.CountryCode)
-	require.False(t, restored.SetCountryCode("de"), "the same country is not written again")
 	require.Empty(t, restored.GeoIP.IP.Join())
+	_, changed = restored.SwapGeoIP(model.GeoIP{CountryCode: "de"})
+	require.False(t, changed, "the same country is not written again")
 	require.Equal(t, uint64(100), runtime.PrevTransferInSnapshot)
 	require.Equal(t, uint64(50), runtime.PrevTransferOutSnapshot)
 
@@ -441,8 +442,7 @@ func TestServerSnapshotCountryCodeConcurrentWithFlush(t *testing.T) {
 		for i := range 200 {
 			// What ReportGeoIP does.
 			country := countries[i%len(countries)]
-			s.GeoIP = &model.GeoIP{CountryCode: country}
-			if s.SetCountryCode(country) {
+			if _, changed := s.SwapGeoIP(model.GeoIP{CountryCode: country}); changed {
 				ServerSnapshotShared.MarkDirty(s.ID)
 			}
 		}
@@ -571,4 +571,35 @@ func TestServerSnapshotSettledLargeTotalsRoundTrip(t *testing.T) {
 	RecordTransferHourlyUsage(restored)
 	in, out = recordedTransfer(t)
 	require.Equal(t, [2]uint64{5, 2}, [2]uint64{in, out}, "a small growth")
+}
+
+func TestServerSnapshotRecoversFuturePoisonedBootTime(t *testing.T) {
+	setupServerSnapshotTest(t)
+	s := restartDashboard(t)
+	now := time.Now().UTC().Truncate(time.Second)
+	futureBoot := uint64(now.Add(8 * time.Hour).Unix())
+	realBoot := uint64(now.Add(-1 * time.Hour).Unix())
+
+	reportHost(t, s, model.Host{BootTime: futureBoot, Version: "1.0.0"})
+	ServerSnapshotShared.Flush(false)
+
+	restored := restartDashboard(t)
+	require.Equal(t, futureBoot, restored.RuntimeSnapshot().Host.BootTime)
+	require.Equal(t, "1.0.0", restored.RuntimeSnapshot().Host.Version)
+
+	result := reportHost(t, restored, model.Host{BootTime: realBoot, Version: "2.0.0"})
+	require.True(t, result.Applied)
+	require.True(t, result.ClockAdjusted)
+	require.True(t, result.HostChanged)
+	require.False(t, result.Restart)
+	require.False(t, result.Stale)
+	ServerSnapshotShared.Flush(false)
+
+	var row model.ServerSnapshot
+	require.NoError(t, DB.First(&row, "server_id = ?", 1).Error)
+	require.Contains(t, row.Host, `"version":"2.0.0"`)
+
+	again := restartDashboard(t)
+	require.Equal(t, realBoot, again.RuntimeSnapshot().Host.BootTime)
+	require.Equal(t, "2.0.0", again.RuntimeSnapshot().Host.Version)
 }

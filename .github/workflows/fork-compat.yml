@@ -1,0 +1,50 @@
+name: Fork MySQL compatibility
+
+on:
+  pull_request:
+    branches: [master]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  mysql-compat:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    services:
+      mysql:
+        image: mysql:8.4
+        env:
+          MYSQL_ROOT_PASSWORD: ci-only-test
+          MYSQL_DATABASE: nezha_ci
+          MYSQL_USER: nezha_ci
+          MYSQL_PASSWORD: ci-only-test
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd="mysqladmin ping -h 127.0.0.1"
+          --health-interval=10s
+          --health-timeout=5s
+          --health-retries=12
+    env:
+      NZ_TEST_MYSQL_DSN: nezha_ci:ci-only-test@tcp(127.0.0.1:3306)/nezha_ci?charset=utf8mb4&parseTime=True&loc=UTC
+      NZ_TEST_WAF_MYSQL_DSN: nezha_ci:ci-only-test@tcp(127.0.0.1:3306)/nezha_ci?charset=utf8mb4&parseTime=True&loc=UTC
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version-file: go.mod
+      - name: Generate Swagger and fetch pinned frontends
+        run: |
+          go install github.com/swaggo/swag/cmd/swag@v1.16.6
+          go install github.com/mikefarah/yq/v4@v4.44.3
+          export PATH="$(go env GOPATH)/bin:$PATH"
+          ./script/fetch-frontends.sh
+          swag init --pd -d cmd/dashboard -g main.go -o cmd/dashboard/docs
+      - name: Test database compatibility
+        run: go test -mod=readonly -p 1 -count=1 ./model ./service/singleton ./cmd/dashboard/controller
+      - name: Build dashboard with pinned frontends
+        run: go build -mod=readonly ./cmd/dashboard

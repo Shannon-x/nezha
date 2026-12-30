@@ -196,9 +196,16 @@ func TestBatchDeleteServicePrunesOnlyDeletedServiceHistory(t *testing.T) {
 		require.NoError(t, singleton.DB.Create(&model.ServiceHistory{ServiceID: id}).Error)
 	}
 
+	// Upstream now rejects a mixed-ownership batch atomically.
 	_, err := batchDeleteService(ctxAsMemberWithBody(100, []uint64{ownID, other.ID}))
-	require.NoError(t, err)
+	require.ErrorContains(t, err, "permission denied")
 	var remaining []uint64
+	require.NoError(t, singleton.DB.Model(&model.ServiceHistory{}).Order("service_id").Pluck("service_id", &remaining).Error)
+	require.Equal(t, []uint64{ownID, other.ID}, remaining)
+	// A subsequent authorized batch still prunes only the deleted service.
+	_, err = batchDeleteService(ctxAsMemberWithBody(100, []uint64{ownID}))
+	require.NoError(t, err)
+	remaining = nil
 	require.NoError(t, singleton.DB.Model(&model.ServiceHistory{}).Pluck("service_id", &remaining).Error)
 	require.Equal(t, []uint64{other.ID}, remaining)
 }

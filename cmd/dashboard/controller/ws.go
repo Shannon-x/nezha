@@ -149,13 +149,10 @@ func serverStream(c *gin.Context) (any, error) {
 	}
 	defer conn.Close()
 
-	deregisterPAT := registerPATConnection(c, func() { _ = conn.Close() })
-	defer deregisterPAT()
+	deregisterStream := registerStreamConnection(c, func() { _ = conn.Close() })
+	defer deregisterStream()
 
-	userIp := c.GetString(model.CtxKeyRealIPStr)
-	if userIp == "" {
-		userIp = c.RemoteIP()
-	}
+	userIp := streamClientIP(c)
 
 	u, isMember := c.Get(model.CtxKeyAuthorizedUser)
 	var (
@@ -176,6 +173,19 @@ func serverStream(c *gin.Context) (any, error) {
 		Conn:        conn,
 	})
 	defer singleton.RemoveOnlineUser(connId)
+
+	// Browsers answer every ping below with a pong. Unread frames would pile up
+	// in the socket receive queue for as long as the page stays open, and each
+	// one can pin a whole page fragment of kernel memory. Reading also answers
+	// pings and close frames from the peer. We never expect inbound payloads.
+	go func() {
+		defer conn.Close()
+		for {
+			if _, _, err := conn.NextReader(); err != nil {
+				return
+			}
+		}
+	}()
 
 	count := 0
 	for {
@@ -271,8 +281,8 @@ func filterServersForViewer(servers []*model.Server, viewerUserID uint64, viewer
 		// Snapshot only what the viewer is allowed to see.
 		runtime := server.RuntimeSnapshot()
 		var countryCode string
-		if server.GeoIP != nil {
-			countryCode = server.GeoIP.CountryCode
+		if runtime.GeoIP != nil {
+			countryCode = runtime.GeoIP.CountryCode
 		}
 		publicHost := runtime.Host
 		if publicHost != nil && !isOwnerOrAdmin {

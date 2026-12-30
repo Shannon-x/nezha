@@ -8,11 +8,18 @@ import (
 	"gorm.io/gorm/clause"
 
 	"github.com/nezhahq/nezha/model"
+	"github.com/nezhahq/nezha/service/singleton"
 )
 
-// errBatchDeleteForeignServer rolls back a server batch delete that names a
-// server the caller may not delete or that does not exist.
-var errBatchDeleteForeignServer = errors.New("batch delete names a server the caller cannot delete")
+var errIncompleteDelete = errors.New("batch contains unavailable resources")
+
+// Keep authorization errors out of the generic database error response.
+func batchDeleteError(err error) error {
+	if errors.Is(err, errIncompleteDelete) {
+		return singleton.Localizer.ErrorT("permission denied")
+	}
+	return newGormError("%v", err)
+}
 
 // deletableRowIDs returns the IDs among ids that the caller may delete,
 // read inside the deleting transaction tx: every existing row for an
@@ -29,6 +36,7 @@ func deletableRowIDs(tx *gorm.DB, c *gin.Context, table any, ids []uint64) ([]ui
 	if len(ids) == 0 {
 		return deletable, nil
 	}
+	ids = model.UniqueIDs(ids)
 	// Keep ownership from changing between the read and the delete on
 	// databases with row-level locking. SQLite serializes writers itself.
 	query := tx.Model(table).Where("id IN (?)", ids)
@@ -41,6 +49,13 @@ func deletableRowIDs(tx *gorm.DB, c *gin.Context, table any, ids []uint64) ([]ui
 	if !callerIsAdmin(c) {
 		query = query.Where("user_id = ?", getUid(c))
 	}
-	err := query.Pluck("id", &deletable).Error
-	return deletable, err
+	if err := query.Pluck("id", &deletable).Error; err != nil {
+		return nil, err
+	}
+	// Members must own the entire batch. Check inside the transaction so a
+	// missing row and a foreign row give the same response and no partial delete.
+	if !callerIsAdmin(c) && len(deletable) != len(ids) {
+		return nil, errIncompleteDelete
+	}
+	return deletable, nil
 }

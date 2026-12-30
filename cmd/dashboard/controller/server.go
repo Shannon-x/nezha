@@ -2,6 +2,8 @@ package controller
 
 import (
 	"errors"
+	"log"
+	"maps"
 	"slices"
 	"strconv"
 	"sync"
@@ -41,6 +43,12 @@ func listServer(c *gin.Context) ([]*model.Server, error) {
 	return ssl, nil
 }
 
+// Enabling a binding can write DNS records even without a domain override.
+func canWriteServerDDNS(c *gin.Context) bool {
+	tok := APITokenFromContext(c)
+	return tok == nil || tok.HasScope(model.ScopeDDNSWrite)
+}
+
 // Edit server
 // @Summary Edit server
 // @Security BearerAuth
@@ -72,10 +80,6 @@ func updateServer(c *gin.Context) (any, error) {
 	}
 	sf.OverrideDDNSDomains = overrideDomains
 
-	if !singleton.DDNSShared.CheckPermission(c, slices.Values(sf.DDNSProfiles)) {
-		return nil, singleton.Localizer.ErrorT("permission denied")
-	}
-
 	var s model.Server
 	// For members, unknown and foreign IDs share one response so server IDs
 	// cannot be enumerated across tenants. Administrators see every server.
@@ -89,44 +93,55 @@ func updateServer(c *gin.Context) (any, error) {
 		return nil, singleton.Localizer.ErrorT("permission denied")
 	}
 
+	writeDDNS := canWriteServerDDNS(c)
+	if !writeDDNS {
+		if s.EnableDDNS != sf.EnableDDNS || !slices.Equal(s.DDNSProfiles, sf.DDNSProfiles) ||
+			!maps.EqualFunc(s.OverrideDDNSDomains, sf.OverrideDDNSDomains, slices.Equal[[]string]) {
+			return nil, singleton.Localizer.ErrorT("permission denied")
+		}
+	} else if !singleton.DDNSShared.CheckPermission(c, slices.Values(sf.DDNSProfiles)) {
+		return nil, singleton.Localizer.ErrorT("permission denied")
+	}
+
 	s.Name = sf.Name
 	s.DisplayIndex = sf.DisplayIndex
 	s.Note = sf.Note
 	s.PublicNote = sf.PublicNote
 	s.HideForGuest = sf.HideForGuest
-	s.EnableDDNS = sf.EnableDDNS
-	s.DDNSProfiles = sf.DDNSProfiles
-	s.OverrideDDNSDomains = sf.OverrideDDNSDomains
+	columns := []string{"Name", "DisplayIndex", "Note", "PublicNote", "HideForGuest", "UpdatedAt"}
+	if writeDDNS {
+		columns = append(columns, "EnableDDNS", "DDNSProfilesRaw", "OverrideDDNSDomainsRaw")
+		s.EnableDDNS = sf.EnableDDNS
+		s.DDNSProfiles = sf.DDNSProfiles
+		s.OverrideDDNSDomains = sf.OverrideDDNSDomains
 
-	ddnsProfilesRaw, err := json.Marshal(s.DDNSProfiles)
-	if err != nil {
-		return nil, err
+		ddnsProfilesRaw, err := json.Marshal(s.DDNSProfiles)
+		if err != nil {
+			return nil, err
+		}
+		s.DDNSProfilesRaw = string(ddnsProfilesRaw)
+
+		overrideDomainsRaw, err := json.Marshal(sf.OverrideDDNSDomains)
+		if err != nil {
+			return nil, err
+		}
+		s.OverrideDDNSDomainsRaw = string(overrideDomainsRaw)
 	}
-	s.DDNSProfilesRaw = string(ddnsProfilesRaw)
 
-	overrideDomainsRaw, err := json.Marshal(sf.OverrideDDNSDomains)
-	if err != nil {
-		return nil, err
-	}
-	s.OverrideDDNSDomainsRaw = string(overrideDomainsRaw)
-
-	// The server may have been deleted since First. A plain Save would insert
-	// the row again when its UPDATE matches nothing; with a Select it does not.
-	// 归属不属于这个表单，不能跟着整行写回：上面读出这一行之后，转移的取消或超时
-	// 可能已经把 user_id 改回了来源用户，整行回写会用读到的旧值把它盖掉，服务器
-	// 就此归了目标用户且没有任何待确认状态。
-	saved := singleton.DB.Select("*").Omit("user_id").Save(&s)
+	// Only update form fields. A concurrent transfer may have changed user_id,
+	// and a deleted server must never be inserted again.
+	saved := singleton.DB.Select(columns).Updates(&s)
 	if saved.Error != nil {
 		return nil, newGormError("%v", saved.Error)
 	}
-	if saved.RowsAffected != 0 {
-		// 内存里的记录要用库里当前的归属，理由同上。
-		if err := singleton.DB.Model(&model.Server{}).Where("id = ?", s.ID).Pluck("user_id", &s.UserID).Error; err != nil {
-			return nil, newGormError("%v", err)
-		}
-	}
-	if saved.RowsAffected == 0 || !singleton.ServerShared.Replace(&s) {
+	if saved.RowsAffected == 0 {
 		return nil, singleton.Localizer.ErrorT("server id %d does not exist", id)
+	}
+	if err := singleton.ServerShared.PublishSavedEdit(&s, writeDDNS); err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, singleton.Localizer.ErrorT("server id %d does not exist", id)
+		}
+		return nil, newGormError("%v", err)
 	}
 
 	return nil, nil
@@ -161,18 +176,21 @@ func batchDeleteServer(c *gin.Context) (any, error) {
 
 	// Only the caller's rows: see deletableRowIDs. Everything below works on
 	// the deleted IDs, so another user's server is never dropped from memory.
-	var deleted []uint64
+	// Serialize with service/cron/alert-rule writes in a fixed order so
+	// concurrent edits cannot reintroduce deleted IDs after cleanup.
+	var (
+		deleted            []uint64
+		serviceSkipServers map[uint64]map[uint64]bool
+		cronServers        map[uint64][]uint64
+		alertRules         map[uint64][]*model.Rule
+	)
+	serviceWriteMu.Lock()
+	cronWriteMu.Lock()
+	alertRuleWriteMu.Lock()
 	err := singleton.DB.Transaction(func(tx *gorm.DB) error {
 		var err error
 		if deleted, err = deletableRowIDs(tx, c, &model.Server{}, servers); err != nil {
 			return err
-		}
-		// For members it is all or nothing: an unknown ID is refused like a
-		// foreign one (the registry check above skips both), so the answer
-		// does not reveal which server IDs exist. Administrators see every
-		// server, so unknown IDs are skipped for them as before.
-		if !callerIsAdmin(c) && len(deleted) != len(slices.Compact(slices.Sorted(slices.Values(servers)))) {
-			return errBatchDeleteForeignServer
 		}
 		if len(deleted) == 0 {
 			return nil
@@ -183,62 +201,214 @@ func batchDeleteServer(c *gin.Context) (any, error) {
 		if err := tx.Unscoped().Delete(&model.ServerGroupServer{}, "server_id in (?)", deleted).Error; err != nil {
 			return err
 		}
+		if serviceSkipServers, err = removeDeletedServiceSkipServers(tx, deleted); err != nil {
+			return err
+		}
+		if cronServers, err = removeDeletedCronServers(tx, deleted); err != nil {
+			return err
+		}
+		if alertRules, err = removeDeletedAlertRuleServers(tx, deleted); err != nil {
+			return err
+		}
 		return nil
 	})
 
-	if errors.Is(err, errBatchDeleteForeignServer) {
-		return nil, singleton.Localizer.ErrorT("permission denied")
-	}
 	if err != nil {
-		return nil, newGormError("%v", err)
+		alertRuleWriteMu.Unlock()
+		cronWriteMu.Unlock()
+		serviceWriteMu.Unlock()
+		return nil, batchDeleteError(err)
 	}
 
-	singleton.AlertsLock.Lock()
-	for _, sid := range deleted {
-		for _, alert := range singleton.Alerts {
-			if singleton.AlertsCycleTransferStatsStore[alert.ID] != nil {
-				delete(singleton.AlertsCycleTransferStatsStore[alert.ID].ServerName, sid)
-				delete(singleton.AlertsCycleTransferStatsStore[alert.ID].Transfer, sid)
-				delete(singleton.AlertsCycleTransferStatsStore[alert.ID].NextUpdate, sid)
-			}
-		}
+	// Retire targets before dropping their exclusions. Keep the resource
+	// writers locked until they can only validate against the new server set.
+	singleton.ServerTransferShared.OnServersDeleted(deleted)
+	singleton.ServerShared.Delete(deleted)
+	singleton.InvalidateServiceGroups()
+	if len(serviceSkipServers) > 0 && singleton.ServiceSentinelShared != nil {
+		singleton.ServiceSentinelShared.UpdateSkipServers(serviceSkipServers)
 	}
+	if len(deleted) > 0 && singleton.CronShared != nil {
+		singleton.CronShared.UpdateServers(cronServers, deleted)
+	}
+	singleton.OnServersDeleted(alertRules, deleted)
+	alertRuleWriteMu.Unlock()
+	cronWriteMu.Unlock()
+	serviceWriteMu.Unlock()
+
 	if len(deleted) > 0 {
 		singleton.DB.Unscoped().Delete(&model.Transfer{}, "server_id in (?)", deleted)
 	}
-	singleton.AlertsLock.Unlock()
 
-	// Cancel any in-flight transfers BEFORE the in-memory ServerShared
-	// entry is dropped: the order shortens the window in which a
-	// concurrent Retry/Register could install a fresh pending entry for
-	// the same serverID and have it wiped by the cleanup. The
-	// transferID-guarded delete inside OnServersDeleted is the
-	// authoritative protection against that race; the ordering here is
-	// belt and braces.
-	singleton.ServerTransferShared.OnServersDeleted(deleted)
-	singleton.ServerShared.Delete(deleted)
 	singleton.DeleteServerSnapshots(deleted)
+	if err := singleton.Conf.RemoveIgnoredIPNotificationServers(deleted); err != nil {
+		log.Printf("NEZHA>> Failed to remove deleted servers from ignored_ip_notification: %v", err)
+	}
 	return nil, nil
+}
+
+// Clean up deleted server IDs across all owners' services, crons, and alert
+// rules: a member deleting their own server may remove an ID referenced by an
+// admin's resource.
+func removeDeletedServiceSkipServers(tx *gorm.DB, deleted []uint64) (map[uint64]map[uint64]bool, error) {
+	if !tx.Migrator().HasTable(&model.Service{}) {
+		return nil, nil
+	}
+	var services []model.Service
+	if err := tx.Session(&gorm.Session{SkipHooks: true}).
+		Select("id", "skip_servers_raw").
+		Where("skip_servers_raw IS NOT NULL AND skip_servers_raw <> '' AND skip_servers_raw <> '{}' AND skip_servers_raw <> 'null'").
+		Find(&services).Error; err != nil {
+		return nil, err
+	}
+	changed := make(map[uint64]map[uint64]bool)
+	for _, svc := range services {
+		var rawMap map[uint64]bool
+		if err := json.Unmarshal([]byte(svc.SkipServersRaw), &rawMap); err != nil {
+			continue
+		}
+		modified := false
+		for _, id := range deleted {
+			if _, ok := rawMap[id]; ok {
+				delete(rawMap, id)
+				modified = true
+			}
+		}
+		if !modified {
+			continue
+		}
+		remaining := model.EnabledIDSet(rawMap)
+		data, err := json.Marshal(remaining)
+		if err != nil {
+			return nil, err
+		}
+		if err := tx.Model(&model.Service{Common: model.Common{ID: svc.ID}}).
+			UpdateColumn("skip_servers_raw", string(data)).Error; err != nil {
+			return nil, err
+		}
+		changed[svc.ID] = remaining
+	}
+	return changed, nil
+}
+
+func removeDeletedCronServers(tx *gorm.DB, deleted []uint64) (map[uint64][]uint64, error) {
+	if !tx.Migrator().HasTable(&model.Cron{}) {
+		return nil, nil
+	}
+	var crons []model.Cron
+	if err := tx.Session(&gorm.Session{SkipHooks: true}).
+		Select("id", "servers_raw").
+		Where("servers_raw IS NOT NULL AND servers_raw <> '' AND servers_raw <> '[]' AND servers_raw <> 'null'").
+		Find(&crons).Error; err != nil {
+		return nil, err
+	}
+	removed := make(map[uint64]bool, len(deleted))
+	for _, id := range deleted {
+		removed[id] = true
+	}
+	changed := make(map[uint64][]uint64)
+	for _, cr := range crons {
+		var rawServers []uint64
+		if err := json.Unmarshal([]byte(cr.ServersRaw), &rawServers); err != nil {
+			continue
+		}
+		remaining := slices.DeleteFunc(slices.Clone(rawServers), func(id uint64) bool { return removed[id] })
+		if len(remaining) == len(rawServers) {
+			continue
+		}
+		remaining = model.UniqueIDs(remaining)
+		if len(remaining) == 0 {
+			remaining = []uint64{}
+		}
+		data, err := json.Marshal(remaining)
+		if err != nil {
+			return nil, err
+		}
+		if err := tx.Model(&model.Cron{Common: model.Common{ID: cr.ID}}).
+			UpdateColumn("servers_raw", string(data)).Error; err != nil {
+			return nil, err
+		}
+		changed[cr.ID] = remaining
+	}
+	return changed, nil
+}
+
+func removeDeletedAlertRuleServers(tx *gorm.DB, deleted []uint64) (map[uint64][]*model.Rule, error) {
+	if !tx.Migrator().HasTable(&model.AlertRule{}) {
+		return nil, nil
+	}
+	var alertRules []model.AlertRule
+	if err := tx.Session(&gorm.Session{SkipHooks: true}).
+		Select("id", "rules_raw").
+		Where("rules_raw IS NOT NULL AND rules_raw <> '' AND rules_raw <> '[]' AND rules_raw <> 'null'").
+		Find(&alertRules).Error; err != nil {
+		return nil, err
+	}
+	changed := make(map[uint64][]*model.Rule)
+	for _, ar := range alertRules {
+		var rules []*model.Rule
+		if err := json.Unmarshal([]byte(ar.RulesRaw), &rules); err != nil {
+			continue
+		}
+		modified := false
+		for _, rule := range rules {
+			if rule == nil {
+				continue
+			}
+			ignoreModified := false
+			for _, id := range deleted {
+				if _, ok := rule.Ignore[id]; ok {
+					delete(rule.Ignore, id)
+					ignoreModified = true
+					modified = true
+				}
+				if _, ok := rule.CycleAdjustments[id]; ok {
+					delete(rule.CycleAdjustments, id)
+					modified = true
+				}
+			}
+			if ignoreModified {
+				rule.Ignore = model.EnabledIDSet(rule.Ignore)
+			}
+		}
+		if !modified {
+			continue
+		}
+		data, err := json.Marshal(rules)
+		if err != nil {
+			return nil, err
+		}
+		if err := tx.Model(&model.AlertRule{Common: model.Common{ID: ar.ID}}).
+			UpdateColumn("rules_raw", string(data)).Error; err != nil {
+			return nil, err
+		}
+		changed[ar.ID] = rules
+	}
+	return changed, nil
 }
 
 // Force update Agent
 // @Summary Force update Agent
 // @Security BearerAuth
 // @Schemes
-// @Description Force update Agent
+// @Description Instruct each Agent to download its own update. Success confirms dispatch only.
 // @Tags auth required
 // @Accept json
 // @param request body []uint64 true "id list"
 // @Produce json
-// @Success 200 {object} model.CommonResponse[model.ServerTaskResponse]
+// @Success 200 {object} model.CommonResponse[model.ForceUpdateResponse]
 // @Router /force-update/server [post]
-func forceUpdateServer(c *gin.Context) (*model.ServerTaskResponse, error) {
+func forceUpdateServer(c *gin.Context) (*model.ForceUpdateResponse, error) {
 	var forceUpdateServers []uint64
 	if err := c.ShouldBindJSON(&forceUpdateServers); err != nil {
 		return nil, err
 	}
 
-	forceUpdateResp := new(model.ServerTaskResponse)
+	if c.DefaultQuery("mode", "agent") != "agent" {
+		return nil, errors.New("unknown agent update mode")
+	}
+
+	forceUpdateResp := new(model.ForceUpdateResponse)
 
 	for _, sid := range forceUpdateServers {
 		server, _ := singleton.ServerShared.Get(sid)
@@ -376,6 +546,10 @@ func setServerConfig(c *gin.Context) (*model.ServerTaskResponse, error) {
 		if !ok || !s.HasPermission(c) || !patAllowsServer(c, sid) {
 			return nil, singleton.Localizer.ErrorT("permission denied")
 		}
+		// The agent configuration controls the address reported to DDNS.
+		if s.EnableDDNS && !canWriteServerDDNS(c) {
+			return nil, singleton.Localizer.ErrorT("permission denied")
+		}
 		if s.GetTaskStream() == nil {
 			resp.Offline = append(resp.Offline, s.ID)
 			continue
@@ -406,7 +580,7 @@ func setServerConfig(c *gin.Context) (*model.ServerTaskResponse, error) {
 				}
 				// The transport can still be sending after its deadline returns.
 				// Keep ownership admission with the actual Send, not the HTTP call.
-				sendErr := s.SendTaskGuarded(task, serverTaskAdmission(c, s.ID))
+				sendErr := s.SendTaskGuarded(task, serverConfigAdmission(c, s.ID))
 				if err := sendErr; err != nil {
 					respMu.Lock()
 					if errors.Is(err, model.ErrTaskStreamOffline) {
