@@ -38,6 +38,10 @@ const (
 	TaskTypeFsWrite
 	TaskTypeFsDelete
 	TaskTypeFsTransfer
+	// TaskTypeUpgradeFromDashboard: the agent installs a release archive that
+	// the dashboard streams to it, see AgentUpdateTask. Agents that predate the
+	// type ignore it without replying.
+	TaskTypeUpgradeFromDashboard
 )
 
 // IsServiceMonitorType reports whether t is a passive service probe. Service
@@ -251,15 +255,16 @@ const (
 
 type Service struct {
 	Common
-	Name                string `json:"name"`
-	Type                uint8  `json:"type"`
-	Target              string `json:"target"`
-	SkipServersRaw      string `json:"-"`
-	Duration            uint64 `json:"duration"`
-	DisplayIndex        int    `json:"display_index"` // 展示排序，越大越靠前
-	Notify              bool   `json:"notify,omitempty"`
-	NotificationGroupID uint64 `json:"notification_group_id"` // 当前服务监控所属的通知组 ID
-	Cover               uint8  `json:"cover"`
+	Name                string   `json:"name"`
+	Type                uint8    `json:"type"`
+	Target              string   `json:"target"`
+	ServerGroupIDs      []uint64 `gorm:"serializer:json" json:"server_group_ids,omitempty"`
+	SkipServersRaw      string   `json:"-"`
+	Duration            uint64   `json:"duration"`
+	DisplayIndex        int      `json:"display_index"` // 展示排序，越大越靠前
+	Notify              bool     `json:"notify,omitempty"`
+	NotificationGroupID uint64   `json:"notification_group_id"` // 当前服务监控所属的通知组 ID
+	Cover               uint8    `json:"cover"`
 
 	EnableTriggerTask      bool   `gorm:"default: false" json:"enable_trigger_task,omitempty"`
 	HideForGuest           bool   `json:"hide_for_guest,omitempty"` // 对游客隐藏
@@ -311,6 +316,11 @@ func (m *Service) HasPermission(ctx *gin.Context) bool {
 	if tok == nil {
 		return true
 	}
+	if len(m.ServerGroupIDs) > 0 {
+		// Future group members cannot be bounded by a token's current server list.
+		wl, ok := tok.(APITokenWhitelistView)
+		return ok && len(wl.ServerIDs()) == 0
+	}
 	switch m.Cover {
 	case ServiceCoverAll:
 		return DenyListSafeForLimitedPAT(tok, m.GetUserID(), skipServersTrueIDs(m.SkipServers))
@@ -352,8 +362,7 @@ func (m *Service) CronSpec() string {
 const MaxServiceDuration uint64 = 30 * 24 * 60 * 60
 
 // ValidateServiceLatency rejects thresholds that cannot be rendered as JSON.
-// With the go_json build tag a request number beyond the float32 range binds
-// as an infinity, which would poison the service list for every viewer.
+// Older go_json decoders converted out-of-range numbers to infinity.
 func ValidateServiceLatency(minLatency, maxLatency float32) error {
 	for _, latency := range [...]float32{minLatency, maxLatency} {
 		if math.IsNaN(float64(latency)) || math.IsInf(float64(latency), 0) {

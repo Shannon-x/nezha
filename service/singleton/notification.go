@@ -49,6 +49,7 @@ type serviceDeliveryRequest struct {
 	groupID uint64
 	desc    string
 	label   string
+	server  *model.Server
 }
 
 type orderedServiceDelivery struct {
@@ -63,8 +64,12 @@ type orderedServiceDelivery struct {
 // SendServiceState preserves incident→recovery order without allowing a
 // slow webhook to accumulate one goroutine per probe result. Only the latest
 // pending phase is retained; a failed current phase retries with backoff.
-func (c *NotificationClass) SendServiceState(serviceID, groupID uint64, desc, label string) {
-	req := serviceDeliveryRequest{groupID: groupID, desc: desc, label: label}
+func (c *NotificationClass) SendServiceState(serviceID, groupID uint64, desc, label string, ext ...*model.Server) {
+	var server *model.Server
+	if len(ext) > 0 {
+		server = ext[0]
+	}
+	req := serviceDeliveryRequest{groupID: groupID, desc: desc, label: label, server: server}
 	c.deliveryMu.Lock()
 	if c.serviceDelivery == nil {
 		c.serviceDelivery = make(map[uint64]*orderedServiceDelivery)
@@ -100,7 +105,11 @@ func (c *NotificationClass) runServiceDelivery(serviceID uint64, state *orderedS
 		if state.ctx.Err() != nil {
 			return
 		}
-		delivered := c.sendNotification(state.ctx, state.current.groupID, state.current.desc, state.current.label)
+		var ext []*model.Server
+		if state.current.server != nil {
+			ext = []*model.Server{state.current.server}
+		}
+		delivered := c.sendNotification(state.ctx, state.current.groupID, state.current.desc, state.current.label, ext...)
 		c.deliveryMu.Lock()
 		// Do not advance to a later phase until every recipient has received the
 		// current one. Otherwise a failed incident can be discarded as soon as a
@@ -478,6 +487,14 @@ func (c *NotificationClass) SendNotification(notificationGroupID uint64, desc st
 }
 
 func (c *NotificationClass) sendNotification(ctx context.Context, notificationGroupID uint64, desc string, muteLabel string, ext ...*model.Server) bool {
+	return c.deliverNotification(ctx, notificationGroupID, desc, muteLabel, nil, ext...)
+}
+
+func (c *NotificationClass) SendTaskNotification(groupID uint64, message string, server *model.Server, task model.TaskNotification) bool {
+	return c.deliverNotification(context.Background(), groupID, message, "", &task, server)
+}
+
+func (c *NotificationClass) deliverNotification(ctx context.Context, notificationGroupID uint64, desc string, muteLabel string, task *model.TaskNotification, ext ...*model.Server) bool {
 	fullMuteLabel := ""
 	if muteLabel != "" {
 		fullMuteLabel = NotificationMuteLabel.AppendNotificationGroupName(muteLabel, c.GetGroupName(notificationGroupID))
@@ -503,14 +520,14 @@ func (c *NotificationClass) sendNotification(ctx context.Context, notificationGr
 		if len(ext) > 0 {
 			server = ext[0]
 		}
-		if !c.sendRecipient(ctx, notificationGroupID, id, desc, fullMuteLabel, server) {
+		if !c.sendRecipient(ctx, notificationGroupID, id, desc, fullMuteLabel, server, task) {
 			allDelivered = false
 		}
 	}
 	return allDelivered
 }
 
-func (c *NotificationClass) sendRecipient(ctx context.Context, notificationGroupID, id uint64, desc, fullMuteLabel string, server *model.Server) bool {
+func (c *NotificationClass) sendRecipient(ctx context.Context, notificationGroupID, id uint64, desc, fullMuteLabel string, server *model.Server, task *model.TaskNotification) bool {
 	cacheKey := ""
 	if fullMuteLabel != "" {
 		cacheKey = notificationMethodMuteLabel(fullMuteLabel, id)
@@ -553,7 +570,7 @@ func (c *NotificationClass) sendRecipient(ctx context.Context, notificationGroup
 	if c.sendForTest != nil {
 		err = c.sendForTest(n, desc, server)
 	} else {
-		err = (&model.NotificationServerBundle{Notification: n, Server: server, Loc: Loc}).SendContext(ctx, desc)
+		err = (&model.NotificationServerBundle{Notification: n, Server: server, Loc: Loc, Task: task}).SendContext(ctx, desc)
 	}
 	if err != nil {
 		// Webhook errors can contain a credential-bearing request URL. Keep

@@ -201,6 +201,69 @@ func denyListCoversAllOwnerServersOutsidePATWhitelist(c *gin.Context, ownerUID u
 	return model.DenyListSafeForLimitedPAT(tok, ownerUID, denyIDs)
 }
 
+// limitedPATCoverAllTargets freezes a *CoverAll write by a server-limited PAT
+// into the explicit list of servers it reaches at write time. Call it only
+// after the deny-list passed assertPATCoverFanoutWithinWhitelist. ok is false
+// for dashboard sessions and unscoped PATs, which keep dynamic CoverAll.
+//
+// GHSA-53gj-x4j5-53vc: the write-time deny-list check cannot see servers added
+// later, and the runtime has no PAT context. Storing CoverAll for a limited PAT
+// let a later server outside its whitelist run the cron command.
+func limitedPATCoverAllTargets(c *gin.Context, ownerUID uint64, denyServers []uint64) (targets []uint64, ok bool) {
+	if !patHasServerWhitelist(c) {
+		return nil, false
+	}
+	return model.CoverAllTargetsForLimitedPAT(patAccessorFromContext(c), ownerUID, denyServers)
+}
+
+// pinCronCoverAllForLimitedPAT stores a limited PAT's CronCoverAll as
+// CronCoverIgnoreAll with an explicit allow-list (GHSA-53gj-x4j5-53vc).
+func pinCronCoverAllForLimitedPAT(c *gin.Context, cover uint8, servers []uint64, ownerUID uint64) (uint8, []uint64) {
+	if cover != model.CronCoverAll {
+		return cover, servers
+	}
+	targets, ok := limitedPATCoverAllTargets(c, ownerUID, servers)
+	if !ok {
+		return cover, servers
+	}
+	return model.CronCoverIgnoreAll, targets
+}
+
+// pinServiceCoverAllForLimitedPAT is the service-monitor analogue.
+func pinServiceCoverAllForLimitedPAT(c *gin.Context, ss *model.Service) {
+	if ss.Cover != model.ServiceCoverAll {
+		return
+	}
+	targets, ok := limitedPATCoverAllTargets(c, ss.GetUserID(), skipServersToDenyList(ss.SkipServers))
+	if !ok {
+		return
+	}
+	ss.Cover = model.ServiceCoverIgnoreAll
+	ss.SkipServers = make(map[uint64]bool, len(targets))
+	for _, id := range targets {
+		ss.SkipServers[id] = true
+	}
+}
+
+// pinAlertRuleCoverAllForLimitedPAT is the alert-rule analogue. A pinned
+// rule matters because alert-trigger crons run on the server that fired it.
+func pinAlertRuleCoverAllForLimitedPAT(c *gin.Context, r *model.AlertRule) {
+	for _, rule := range r.Rules {
+		if rule == nil || rule.Cover != model.RuleCoverAll {
+			continue
+		}
+		targets, ok := limitedPATCoverAllTargets(c, r.GetUserID(), skipServersToDenyList(rule.Ignore))
+		if !ok {
+			return
+		}
+		rule.Cover = model.RuleCoverIgnoreAll
+		rule.Ignore = make(map[uint64]bool, len(targets))
+		for _, id := range targets {
+			rule.Ignore[id] = true
+		}
+	}
+}
+
 // coverMode 抽象「cover 字段在 dispatch 时如何解读 servers 字段」。
 //
 // 写侧 rejectImplicit* 与运行时 manual/batch-delete 入口共用同一条 PAT 收口
@@ -212,7 +275,8 @@ type coverMode uint8
 const (
 	// coverModePinnedByCaller: dispatch 阶段不按 servers 字段做 fan-out，
 	// 真实目标在 fire 时由外部信号（如告警触发者 server）钉死。代表：
-	// CronCoverAlertTrigger。PAT 在这里不做额外收口。
+	// CronCoverAlertTrigger。这里不做收口，受限 PAT 在写侧就不能写入这种
+	// cover（rejectImplicitCoverForLimitedPATWithOwner，GHSA-r2m8-cp2w-jgp2）。
 	coverModePinnedByCaller coverMode = iota
 
 	// coverModeAllMinusDeny: dispatch 时取 owner 全量 server 集合，再减去
@@ -380,9 +444,9 @@ func serviceCoverMode(cover uint8) coverMode {
 // empty under non-CoverAll modes — that's allow-list semantics, safe — or
 // (b) under CronCoverAll, supply a deny-list that already covers every
 // owner-visible server outside the PAT whitelist, otherwise CronTrigger fans
-// out to those servers. Alert triggers stay unrestricted because their
-// dispatch boundary is enforced by Cron.HasPermission against the trigger
-// server id.
+// out to those servers. A limited PAT cannot write CronCoverAlertTrigger at
+// all (GHSA-r2m8-cp2w-jgp2): the cron runs on whichever server fires an owner
+// alert rule or service monitor, and those are not bounded by the PAT.
 func rejectImplicitCoverForLimitedPAT(c *gin.Context, cover uint8, denyServers []uint64) error {
 	return rejectImplicitCoverForLimitedPATWithOwner(c, cover, denyServers, getUid(c))
 }
@@ -398,10 +462,14 @@ func rejectImplicitCoverForLimitedPAT(c *gin.Context, cover uint8, denyServers [
 // 实现层只是把参数翻译到共享底座 assertPATCoverFanoutWithinWhitelist 上；
 // 写侧/运行时入口共用同一裁决，避免两边语义漂移。
 func rejectImplicitCoverForLimitedPATWithOwner(c *gin.Context, cover uint8, denyServers []uint64, ownerUID uint64) error {
-	// 写侧只关心 CronCoverAll 的 deny-list 是否充分——CoverIgnoreAll 的
-	// allow-list 在 checkCronServerListPermission 已经过 Server.HasPermission
-	// 收口；CoverAlertTrigger 在 fire 时再校验。保留这条提前 return 与
-	// 老语义完全一致，避免重复 403。
+	// GHSA-r2m8-cp2w-jgp2：告警触发任务在 fire 时只校验 owner，不校验 PAT
+	// 白名单。owner 的告警规则/服务监控可以覆盖白名单外的服务器，所以受限
+	// PAT 不得写入告警触发任务的命令，否则命令会在白名单外执行。
+	if cover == model.CronCoverAlertTrigger && patHasServerWhitelist(c) {
+		return singleton.Localizer.ErrorT("permission denied")
+	}
+	// CoverIgnoreAll 的 allow-list 在 checkCronServerListPermission 已经过
+	// Server.HasPermission 收口，这里只检查 CronCoverAll 的 deny-list。
 	if cover != model.CronCoverAll {
 		return nil
 	}
@@ -456,6 +524,9 @@ func enforcePATCronDispatchScope(c *gin.Context, cr *model.Cron) error {
 func enforcePATServiceDispatchScope(c *gin.Context, svc *model.Service) error {
 	if svc == nil {
 		return nil
+	}
+	if len(svc.ServerGroupIDs) > 0 && patHasServerWhitelist(c) {
+		return singleton.Localizer.ErrorT("permission denied")
 	}
 	return assertPATCoverFanoutWithinWhitelist(c, svc.GetUserID(), serviceCoverMode(svc.Cover), skipServersToDenyList(svc.SkipServers))
 }

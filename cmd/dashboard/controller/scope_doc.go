@@ -30,11 +30,19 @@
 //	server.get            nezha:server:read
 //	server.exec           nezha:server:exec
 //	fs.list               nezha:server:read
-//	fs.read               nezha:server:read
+//	fs.read               nezha:server:read+write
 //	fs.write              nezha:server:write
 //	fs.delete             nezha:server:delete
-//	fs.download_url       nezha:server:read
+//	fs.download_url       nezha:server:read+write
 //	fs.upload_url         nezha:server:write
+//
+// # Additional restrictions
+//
+// File downloads recheck both scopes when the link is redeemed.
+// Changing a server's DDNS settings or sending configuration to an agent
+// with DDNS enabled also requires nezha:ddns:write.
+// A token restricted by server_ids cannot create, edit or delete notification
+// channels, notification groups or DDNS profiles, including for administrators.
 //
 // # REST endpoints (PAT required scope)
 //
@@ -45,6 +53,8 @@
 //	POST   /api/v1/batch-delete/server               nezha:inventory:delete
 //	POST   /api/v1/batch-move/server                 nezha:server:write
 //	POST   /api/v1/force-update/server               nezha:server:write
+//	POST   /api/v1/force-update/dashboard            nezha:server:write
+//	GET    /api/v1/force-update/dashboard/{id}       nezha:server:write
 //	POST   /api/v1/server-group                      nezha:server:write
 //	PATCH  /api/v1/server-group/{id}                 nezha:server:write
 //	POST   /api/v1/batch-delete/server-group         nezha:inventory:delete

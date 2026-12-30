@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -476,14 +477,8 @@ func listServerServices(c *gin.Context) ([]*model.ServiceInfos, error) {
 	}
 
 	for _, service := range services {
-		if service.Cover == model.ServiceCoverAll {
-			if service.SkipServers[serverID] {
-				continue
-			}
-		} else {
-			if !service.SkipServers[serverID] {
-				continue
-			}
+		if !singleton.ServiceCoversServer(service, serverID) {
+			continue
 		}
 
 		historyResult, ok := historyResults[service.ID]
@@ -548,14 +543,8 @@ func queryServerServicesFromDB(ctx context.Context, serverID uint64, serverName 
 
 	var result []*model.ServiceInfos
 	for _, service := range services {
-		if service.Cover == model.ServiceCoverAll {
-			if service.SkipServers[serverID] {
-				continue
-			}
-		} else {
-			if !service.SkipServers[serverID] {
-				continue
-			}
+		if !singleton.ServiceCoversServer(service, serverID) {
+			continue
 		}
 
 		records, ok := grouped[service.ID]
@@ -610,7 +599,7 @@ func listServerWithServices(c *gin.Context) ([]uint64, error) {
 			}
 		} else {
 			// 只包含指定的服务器
-			for serverID, enabled := range service.SkipServers {
+			for serverID, enabled := range singleton.ServiceSelectedServers(service) {
 				if enabled {
 					serverIDSet[serverID] = true
 				}
@@ -631,6 +620,10 @@ func listServerWithServices(c *gin.Context) ([]uint64, error) {
 
 	return ret, nil
 }
+
+// Keep group validation, persistence and publication together. A group deletion
+// must not race a service edit that has already validated the old selection.
+var serviceWriteMu sync.Mutex
 
 // Create service
 // @Summary Create service
@@ -670,6 +663,7 @@ func createService(c *gin.Context) (uint64, error) {
 	m.Target = strings.TrimSpace(mf.Target)
 	m.Type = mf.Type
 	m.SkipServers = mf.SkipServers
+	m.ServerGroupIDs = mf.ServerGroupIDs
 	m.Cover = mf.Cover
 	m.DisplayIndex = mf.DisplayIndex
 	m.Notify = mf.Notify
@@ -688,7 +682,11 @@ func createService(c *gin.Context) (uint64, error) {
 	if err := checkTriggerTaskReferences(c, nil, m.FailTriggerTasks, m.RecoverTriggerTasks); err != nil {
 		return 0, err
 	}
-	normalizeServiceReferences(&m)
+	serviceWriteMu.Lock()
+	defer serviceWriteMu.Unlock()
+	if err := normalizeServiceReferences(c, &m, nil); err != nil {
+		return 0, err
+	}
 	if err := validateServers(c, &m); err != nil {
 		return 0, err
 	}
@@ -741,6 +739,8 @@ func updateService(c *gin.Context) (any, error) {
 		return nil, singleton.Localizer.ErrorT("permission denied")
 	}
 
+	serviceWriteMu.Lock()
+	defer serviceWriteMu.Unlock()
 	var m model.Service
 	if err := singleton.DB.First(&m, id).Error; err != nil {
 		return nil, missingResourceError(c, singleton.Localizer.ErrorT("service id %d does not exist", id))
@@ -749,13 +749,18 @@ func updateService(c *gin.Context) (any, error) {
 	if !m.HasPermission(c) {
 		return nil, singleton.Localizer.ErrorT("permission denied")
 	}
-	// Trigger tasks deleted since they were stored stay accepted.
+	// Previously stored references can be pruned on edit.
+	storedSkipServers := m.SkipServers
 	storedTriggerTasks := slices.Concat(m.FailTriggerTasks, m.RecoverTriggerTasks)
 
 	m.Name = mf.Name
 	m.Target = strings.TrimSpace(mf.Target)
 	m.Type = mf.Type
 	m.SkipServers = mf.SkipServers
+	// Older clients omit group IDs. An explicit empty array clears the selection.
+	if mf.ServerGroupIDs != nil || mf.Cover != model.ServiceCoverIgnoreAll {
+		m.ServerGroupIDs = mf.ServerGroupIDs
+	}
 	m.Cover = mf.Cover
 	m.DisplayIndex = mf.DisplayIndex
 	m.Notify = mf.Notify
@@ -774,7 +779,9 @@ func updateService(c *gin.Context) (any, error) {
 	if err := checkTriggerTaskReferences(c, storedTriggerTasks, m.FailTriggerTasks, m.RecoverTriggerTasks); err != nil {
 		return 0, err
 	}
-	normalizeServiceReferences(&m)
+	if err := normalizeServiceReferences(c, &m, storedSkipServers); err != nil {
+		return nil, err
+	}
 	if err := validateServers(c, &m); err != nil {
 		return 0, err
 	}
@@ -824,6 +831,8 @@ func batchDeleteService(c *gin.Context) (any, error) {
 		return nil, err
 	}
 
+	serviceWriteMu.Lock()
+	defer serviceWriteMu.Unlock()
 	if !singleton.ServiceSentinelShared.CheckPermission(c, slices.Values(ids)) {
 		return nil, singleton.Localizer.ErrorT("permission denied")
 	}
@@ -854,7 +863,7 @@ func batchDeleteService(c *gin.Context) (any, error) {
 		return tx.Unscoped().Delete(&model.ServiceHistory{}, "service_id in (?)", deleted).Error
 	})
 	if err != nil {
-		return nil, err
+		return nil, batchDeleteError(err)
 	}
 	singleton.ServiceSentinelShared.Delete(deleted)
 	singleton.ServiceSentinelShared.UpdateServiceList()
@@ -866,9 +875,37 @@ func validateServers(c *gin.Context, ss *model.Service) error {
 		return err
 	}
 
+	if len(ss.ServerGroupIDs) > 0 {
+		if ss.Cover != model.ServiceCoverIgnoreAll || patHasServerWhitelist(c) {
+			return singleton.Localizer.ErrorT("permission denied")
+		}
+		slices.Sort(ss.ServerGroupIDs)
+		ss.ServerGroupIDs = slices.Compact(ss.ServerGroupIDs)
+		// Restrict references to groups controlled by the service owner, allowing
+		// administrator services and groups (including legacy user_id=0 rows) to
+		// work together. A member must never be able to expand an administrator's
+		// service by editing a member-owned group.
+		if len(ss.ServerGroupIDs) > 256 || ss.ServerGroupIDs[0] == 0 {
+			return singleton.Localizer.ErrorT("have invalid server id")
+		}
+		var groups []model.ServerGroup
+		if err := singleton.DB.Select("id", "user_id").Where("id IN ?", ss.ServerGroupIDs).Find(&groups).Error; err != nil {
+			return newGormError("%v", err)
+		}
+		if len(groups) != len(ss.ServerGroupIDs) {
+			return singleton.Localizer.ErrorT("permission denied")
+		}
+		for _, group := range groups {
+			if !singleton.ServiceCanUseServerGroup(ss.GetUserID(), group.UserID) {
+				return singleton.Localizer.ErrorT("permission denied")
+			}
+		}
+	}
 	if err := rejectImplicitServiceCoverForLimitedPAT(c, ss.Cover, ss.SkipServers, ss.GetUserID()); err != nil {
 		return err
 	}
+	// 受限 PAT 的 CoverAll 必须固化为写入时可达的服务器（GHSA-53gj-x4j5-53vc）。
+	pinServiceCoverAllForLimitedPAT(c, ss)
 
 	if !singleton.CronShared.CheckPermission(c, slices.Values(ss.FailTriggerTasks)) {
 		return singleton.Localizer.ErrorT("permission denied")

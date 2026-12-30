@@ -164,6 +164,10 @@ type Config struct {
 
 	AvgPingCount int `koanf:"avg_ping_count" json:"avg_ping_count,omitempty"`
 
+	// AgentUpdateRepositories lists additional GitHub owner/repo pairs allowed
+	// for dashboard delivery. Only the official sources are enabled by default.
+	AgentUpdateRepositories []string `koanf:"agent_update_repositories" json:"agent_update_repositories,omitempty"`
+
 	NATMemberDomains []string `koanf:"nat_member_domains" json:"nat_member_domains,omitempty"`
 
 	Debug          bool   `koanf:"debug" json:"debug,omitempty"`           // debug模式开关
@@ -233,6 +237,10 @@ type Config struct {
 	// envKeys holds the top-level settings supplied by NZ_* variables, in the
 	// underscore-free spelling of the environment. save() consults it.
 	envKeys map[string]any `json:"-"`
+}
+
+func (c *Config) HasFilePath() bool {
+	return c != nil && c.filePath != ""
 }
 
 type HTTPSConf struct {
@@ -460,7 +468,16 @@ func (c *Config) Save() error {
 	return c.save()
 }
 
-// WithReadLock keeps a settings snapshot consistent with concurrent config saves.
+// PlainIPInNotification reads the IP visibility setting under the same lock
+// as a dashboard settings update.
+func (c *Config) PlainIPInNotification() bool {
+	c.saveMu.Lock()
+	defer c.saveMu.Unlock()
+	return c.EnablePlainIPInNotification
+}
+
+// WithReadLock observes one committed settings snapshot. Take this lock
+// before the more specific settings locks, just like WithWriteLock.
 func (c *Config) WithReadLock(read func()) {
 	c.saveMu.RLock()
 	defer c.saveMu.RUnlock()

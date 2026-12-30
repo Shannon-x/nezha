@@ -4,11 +4,10 @@ import (
 	"fmt"
 	"log"
 	"maps"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
-
-	"github.com/jinzhu/copier"
 
 	"github.com/nezhahq/nezha/model"
 )
@@ -43,6 +42,42 @@ var (
 // keep them apart. Go aborts the whole process on a concurrent map read and
 // write. Always taken after AlertsLock.
 var cycleTransferStatsMu sync.Mutex
+
+// CopyAlertRules omits expired adjustments without changing persisted rules.
+// The evaluator can initialize its caches while holding AlertsLock for reading.
+func CopyAlertRules() []*model.AlertRule {
+	AlertsLock.RLock()
+	defer AlertsLock.RUnlock()
+	cycleTransferStatsMu.Lock()
+	defer cycleTransferStatsMu.Unlock()
+
+	alerts := make([]*model.AlertRule, 0, len(Alerts))
+	for _, stored := range Alerts {
+		if stored == nil {
+			continue
+		}
+		alert := *stored
+		alert.Rules = slices.Clone(stored.Rules)
+		for i, rule := range alert.Rules {
+			if rule == nil {
+				continue
+			}
+			view := *rule
+			view.NextTransferAt = nil
+			view.LastCycleStatus = nil
+			if len(rule.CycleAdjustments) > 0 {
+				start := rule.GetTransferDurationStart()
+				view.CycleAdjustments = maps.Clone(rule.CycleAdjustments)
+				maps.DeleteFunc(view.CycleAdjustments, func(_ uint64, adjustment model.CycleAdjustment) bool {
+					return !adjustment.PeriodStart.Equal(start)
+				})
+			}
+			alert.Rules[i] = &view
+		}
+		alerts = append(alerts, &alert)
+	}
+	return alerts
+}
 
 // CopyCycleTransferStats returns a copy of the cycle transfer statistics that
 // shares no map with the store and is safe to read and filter without a lock.
@@ -259,6 +294,18 @@ func AlertSentinelStart() {
 func OnRefreshOrAddAlert(alert *model.AlertRule) {
 	AlertsLock.Lock()
 	defer AlertsLock.Unlock()
+	if alertsStore == nil {
+		alertsStore = make(map[uint64]map[uint64][]model.TimedAlertPoint)
+	}
+	if alertsPrevState == nil {
+		alertsPrevState = make(map[uint64]map[uint64]uint8)
+	}
+	if alertsLastMetricSeq == nil {
+		alertsLastMetricSeq = make(map[uint64]map[uint64]uint64)
+	}
+	if AlertsCycleTransferStatsStore == nil {
+		AlertsCycleTransferStatsStore = make(map[uint64]*model.CycleTransferStats)
+	}
 	cancelAlertDeliveries(alert.ID)
 	delete(alertsStore, alert.ID)
 	delete(alertsPrevState, alert.ID)
@@ -297,6 +344,109 @@ func OnDeleteAlert(id []uint64) {
 		Alerts = currentAlerts
 		delete(AlertsCycleTransferStatsStore, i)
 	}
+}
+
+// OnServersDeleted publishes updated alert rules and clears per-server alert
+// state and statistics for deleted servers.
+func OnServersDeleted(rulesByAlert map[uint64][]*model.Rule, deletedServerIDs []uint64) {
+	if len(rulesByAlert) == 0 && len(deletedServerIDs) == 0 {
+		return
+	}
+	AlertsLock.Lock()
+	cycleTransferStatsMu.Lock()
+
+	for _, sid := range deletedServerIDs {
+		for alertID := range alertsStore {
+			delete(alertsStore[alertID], sid)
+		}
+		for alertID := range alertsPrevState {
+			delete(alertsPrevState[alertID], sid)
+		}
+		for alertID := range alertsLastMetricSeq {
+			delete(alertsLastMetricSeq[alertID], sid)
+		}
+		for _, alert := range Alerts {
+			if alert == nil {
+				continue
+			}
+			if stats := AlertsCycleTransferStatsStore[alert.ID]; stats != nil {
+				delete(stats.ServerName, sid)
+				delete(stats.Transfer, sid)
+				delete(stats.NextUpdate, sid)
+			}
+		}
+	}
+
+	for i, alert := range Alerts {
+		if alert == nil {
+			continue
+		}
+		updatedRules, hasRuleUpdates := rulesByAlert[alert.ID]
+		needsClone := hasRuleUpdates
+		if !needsClone && len(deletedServerIDs) > 0 {
+			for _, rule := range alert.Rules {
+				if rule == nil {
+					continue
+				}
+				if hasAnyServerKey(rule.NextTransferAt, deletedServerIDs) || hasAnyServerKey(rule.LastCycleStatus, deletedServerIDs) {
+					needsClone = true
+					break
+				}
+			}
+		}
+		if !needsClone {
+			continue
+		}
+		nextAlert := *alert
+		nextAlert.Rules = slices.Clone(alert.Rules)
+		for j, rule := range nextAlert.Rules {
+			if rule == nil {
+				continue
+			}
+			nextRule := *rule
+			if hasRuleUpdates && j < len(updatedRules) && updatedRules[j] != nil {
+				if updatedRules[j].Ignore != nil {
+					nextRule.Ignore = maps.Clone(updatedRules[j].Ignore)
+				} else {
+					nextRule.Ignore = nil
+				}
+				if updatedRules[j].CycleAdjustments != nil {
+					nextRule.CycleAdjustments = maps.Clone(updatedRules[j].CycleAdjustments)
+				} else {
+					nextRule.CycleAdjustments = nil
+				}
+			}
+			if hasAnyServerKey(nextRule.NextTransferAt, deletedServerIDs) {
+				nextRule.NextTransferAt = maps.Clone(nextRule.NextTransferAt)
+				for _, sid := range deletedServerIDs {
+					delete(nextRule.NextTransferAt, sid)
+				}
+			}
+			if hasAnyServerKey(nextRule.LastCycleStatus, deletedServerIDs) {
+				nextRule.LastCycleStatus = maps.Clone(nextRule.LastCycleStatus)
+				for _, sid := range deletedServerIDs {
+					delete(nextRule.LastCycleStatus, sid)
+				}
+			}
+			nextAlert.Rules[j] = &nextRule
+		}
+		Alerts[i] = &nextAlert
+	}
+
+	cycleTransferStatsMu.Unlock()
+	AlertsLock.Unlock()
+}
+
+func hasAnyServerKey[V any](m map[uint64]V, ids []uint64) bool {
+	if len(m) == 0 {
+		return false
+	}
+	for _, id := range ids {
+		if _, ok := m[id]; ok {
+			return true
+		}
+	}
+	return false
 }
 
 // checkStatus 检查报警规则并发送报警
@@ -393,29 +543,25 @@ func checkStatusForServer(alert *model.AlertRule, server *model.Server) {
 	if !known {
 		return
 	}
-	// 保存当前服务器状态信息
-	curServer := model.Server{}
-	copier.Copy(&curServer, server)
-
 	// 本次未通过检查
 	if !passed {
 		newIncident := alertsPrevState[alert.ID][server.ID] != _RuleCheckFail
 		if newIncident {
 			alertsPrevState[alert.ID][server.ID] = _RuleCheckFail
-			message := fmt.Sprintf("[%s] %s(%s) %s", Localizer.T("Incident"),
-				server.Name, IPDesensitize(server.GeoIP.IP.Join()), alert.Name)
-			startAlertDelivery(alert, &curServer, message, NotificationMuteLabel.ServerIncident(server.ID, alert.ID), alertDeliveryIncident)
+			curServer := NotificationServer(server, runtime)
+			message := FormatAlertNotification(false, curServer, alert.Name)
+			startAlertDelivery(alert, curServer, message, NotificationMuteLabel.ServerIncident(server.ID, alert.ID), alertDeliveryIncident)
 		}
 		if shouldRunAlertFailTasks(alert.TriggerMode, newIncident) {
-			go CronShared.SendTriggerTasks(alert.FailTriggerTasks, curServer.ID, alert.UserID)
+			go CronShared.SendTriggerTasks(alert.FailTriggerTasks, server.ID, alert.UserID)
 		}
 	} else {
 		// 本次通过检查但上一次的状态为失败，则发送恢复通知
 		if alertsPrevState[alert.ID][server.ID] == _RuleCheckFail {
-			message := fmt.Sprintf("[%s] %s(%s) %s", Localizer.T("Resolved"),
-				server.Name, IPDesensitize(server.GeoIP.IP.Join()), alert.Name)
+			curServer := NotificationServer(server, runtime)
+			message := FormatAlertNotification(true, curServer, alert.Name)
 			go CronShared.SendTriggerTasks(alert.RecoverTriggerTasks, curServer.ID, alert.UserID)
-			startAlertDelivery(alert, &curServer, message, NotificationMuteLabel.ServerIncidentResolved(server.ID, alert.ID), alertDeliveryRecovery)
+			startAlertDelivery(alert, curServer, message, NotificationMuteLabel.ServerIncidentResolved(server.ID, alert.ID), alertDeliveryRecovery)
 		}
 		alertsPrevState[alert.ID][server.ID] = _RuleCheckPass
 	}

@@ -1,4 +1,4 @@
-FROM golang:1.26-bookworm AS builder
+FROM golang:1.27-bookworm AS builder
 
 # Install build dependencies
 RUN apt-get update && apt-get install -y git gcc libc6-dev ca-certificates
@@ -17,7 +17,7 @@ RUN go install github.com/swaggo/swag/cmd/swag@v1.16.6
 
 
 # Generate swagger (after frontend assets are in place, though swag doesn't strictly depend on them but main.go might embed them)
-RUN swag init -g cmd/dashboard/main.go -o cmd/dashboard/docs --parseDependency || true
+RUN swag init --pd -d cmd/dashboard -g main.go -o cmd/dashboard/docs
 
 # Build the application
 RUN CGO_ENABLED=1 go build -v -ldflags="-s -w" -o dashboard ./cmd/dashboard

@@ -14,7 +14,6 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
-	"github.com/jinzhu/copier"
 	"github.com/robfig/cron/v3"
 	"golang.org/x/exp/constraints"
 
@@ -390,6 +389,64 @@ func (ss *ServiceSentinel) UpdateServiceList() {
 	sortServices(ss.serviceList)
 }
 
+// UpdateServerGroups publishes committed selections without restarting probes
+// or invalidating service status. Readers may still hold the previous pointers.
+func (ss *ServiceSentinel) UpdateServerGroups(groupsByService map[uint64][]uint64) {
+	ss.servicesLock.Lock()
+	defer ss.servicesLock.Unlock()
+	ss.serviceListLock.Lock()
+	defer ss.serviceListLock.Unlock()
+
+	for id, groups := range groupsByService {
+		if current := ss.services[id]; current != nil {
+			next := *current
+			next.ServerGroupIDs = slices.Clone(groups)
+			ss.services[id] = &next
+		}
+	}
+	for i, service := range ss.serviceList {
+		if _, changed := groupsByService[service.ID]; changed {
+			ss.serviceList[i] = ss.services[service.ID]
+		}
+	}
+}
+
+// UpdateSkipServers publishes committed explicit server selections without
+// restarting probes or invalidating service status. Readers may still hold
+// the previous pointers.
+func (ss *ServiceSentinel) UpdateSkipServers(skipServersByService map[uint64]map[uint64]bool) {
+	ss.servicesLock.Lock()
+	defer ss.servicesLock.Unlock()
+	ss.serviceListLock.Lock()
+	defer ss.serviceListLock.Unlock()
+
+	for id, skipServers := range skipServersByService {
+		if current := ss.services[id]; current != nil {
+			next := *current
+			if skipServers == nil {
+				next.SkipServers = make(map[uint64]bool)
+			} else {
+				next.SkipServers = maps.Clone(skipServers)
+			}
+			ss.services[id] = &next
+		}
+	}
+	for i, service := range ss.serviceList {
+		if _, changed := skipServersByService[service.ID]; changed {
+			ss.serviceList[i] = ss.services[service.ID]
+		}
+	}
+}
+
+func (ss *ServiceSentinel) scheduleService(service *model.Service) (cron.EntryID, error) {
+	id := service.ID
+	return CronShared.AddFunc(service.CronSpec(), func() {
+		if current, ok := ss.Get(id); ok {
+			ss.dispatchBus <- current
+		}
+	})
+}
+
 // loadServiceHistory 加载服务监控器的历史状态信息
 func (ss *ServiceSentinel) loadServiceHistory() error {
 	var services []*model.Service
@@ -421,16 +478,14 @@ func (ss *ServiceSentinel) loadServiceHistory() error {
 			log.Printf("NEZHA>> quarantining service %d: %v", service.ID, err)
 			continue
 		}
-		task := service
-		// 通过cron定时将服务监控任务传递给任务调度管道
-		service.CronJobID, err = CronShared.AddFunc(task.CronSpec(), func() {
-			ss.dispatchBus <- task
-		})
+		service.CronJobID, err = ss.scheduleService(service)
 		if err != nil {
 			log.Printf("NEZHA>> quarantining service %d: %v", service.ID, err)
 			continue
 		}
+		ss.servicesLock.Lock()
 		ss.services[service.ID] = service
+		ss.servicesLock.Unlock()
 		ss.serviceCurrentStatusData[service.ID] = new(serviceTaskStatus)
 		ss.serviceCurrentStatusData[service.ID].result = make([]serviceWindowBucket, 0, _CurrentStatusSize)
 		ss.serviceStatusToday[service.ID] = &_TodayStatsOfService{}
@@ -592,9 +647,7 @@ func (ss *ServiceSentinel) Update(m *model.Service) error {
 
 	var err error
 	// 写入新任务
-	m.CronJobID, err = CronShared.AddFunc(m.CronSpec(), func() {
-		ss.dispatchBus <- m
-	})
+	m.CronJobID, err = ss.scheduleService(m)
 	if err != nil {
 		return err
 	}
@@ -703,16 +756,26 @@ func (ss *ServiceSentinel) LoadStats() map[uint64]*serviceResponseItem {
 		ss.monthlyStatus[k].CurrentUp = v.Up
 	}
 
-	return ss.monthlyStatus
+	// Snapshot both the service metadata and day buckets under the same locks.
+	// They can change while the HTTP handler filters and encodes this response.
+	stats := make(map[uint64]*serviceResponseItem, len(ss.monthlyStatus))
+	for id, live := range ss.monthlyStatus {
+		item := *live
+		item.Up = new(*live.Up)
+		item.Down = new(*live.Down)
+		item.Delay = new(*live.Delay)
+		stats[id] = &item
+	}
+	return stats
 }
 
 func (ss *ServiceSentinel) CopyStats() map[uint64]model.ServiceResponseItem {
-	var stats map[uint64]*serviceResponseItem
-	copier.Copy(&stats, ss.LoadStats())
+	stats := ss.LoadStats()
 
 	sri := make(map[uint64]model.ServiceResponseItem)
 	for k, service := range stats {
 		service.ServiceName = service.service.Name
+		service.DisplayIndex = service.service.DisplayIndex
 		sri[k] = service.ServiceResponseItem
 	}
 
@@ -759,19 +822,9 @@ func canReportServiceResult(service *model.Service, reporter *model.Server, task
 	if service == nil || reporter == nil || uint64(service.Type) != taskType {
 		return false
 	}
-	switch service.Cover {
-	case model.ServiceCoverAll:
-		if service.SkipServers[reporter.ID] {
-			return false
-		}
-	case model.ServiceCoverIgnoreAll:
-		if !service.SkipServers[reporter.ID] {
-			return false
-		}
-	default:
+	if !ServiceCoversServer(service, reporter.ID) {
 		return false
 	}
-
 	return serverTaskResultAdmitted(reporter, service.UserID)
 }
 
@@ -962,16 +1015,16 @@ func (ss *ServiceSentinel) processReport(r ReportData, serverShared *ServerClass
 
 	// 计算在线率，
 	var stateCode uint8
+	var upPercent uint64
+	var hasStats bool
 	{
-		upPercent := uint64(0)
 		rd := ss.serviceResponseDataStore[mh.GetId()]
 		if rd.Down+rd.Up > 0 {
 			upPercent = rd.Up * 100 / (rd.Down + rd.Up)
-		}
-		if rd.Down+rd.Up == 0 {
-			stateCode = StatusNoData
-		} else {
+			hasStats = true
 			stateCode = GetStatusCode(upPercent)
+		} else {
+			stateCode = StatusNoData
 		}
 	}
 
@@ -989,7 +1042,7 @@ func (ss *ServiceSentinel) processReport(r ReportData, serverShared *ServerClass
 			serviceCurrentStatusData.stateEpoch = serviceEventSequence.Add(1)
 		}
 
-		notifyCheck(&r, m, cs, mh, lastStatus, stateCode, serviceCurrentStatusData.stateEpoch)
+		notifyCheck(&r, m, cs, mh, lastStatus, stateCode, upPercent, hasStats, serviceCurrentStatusData.stateEpoch)
 	}
 
 	// TLS 证书报警仅适用于 HTTPS 探针。其它探针的任意响应文本
@@ -997,6 +1050,11 @@ func (ss *ServiceSentinel) processReport(r ReportData, serverShared *ServerClass
 	if mh.Type == model.TaskTypeHTTPGet && strings.HasPrefix(strings.ToLower(cs.Target), "https://") {
 		if ss.serviceReportBeforeTLSSideEffectsHook != nil {
 			ss.serviceReportBeforeTLSSideEffectsHook(mh.GetId())
+		}
+		reporterServer := m[r.Reporter]
+		var reporterName string
+		if reporterServer != nil {
+			reporterName = reporterServer.Name
 		}
 		var errMsg string
 		if strings.HasPrefix(mh.Data, "SSL证书错误：") {
@@ -1007,7 +1065,7 @@ func (ss *ServiceSentinel) processReport(r ReportData, serverShared *ServerClass
 				errMsg = mh.Data
 				if cs.Notify {
 					muteLabel := NotificationMuteLabel.ServiceTLS(mh.GetId(), "network")
-					NotificationShared.SendNotificationAsync(cs.NotificationGroupID, Localizer.Tf("[TLS] Fetch cert info failed, Reporter: %s, Error: %s", cs.Name, errMsg), muteLabel)
+					NotificationShared.SendNotificationAsync(cs.NotificationGroupID, FormatTLSFetchErrorNotification(cs.Name, reporterName, errMsg), muteLabel, serverExtForNotification(reporterServer)...)
 				}
 			}
 		} else {
@@ -1054,32 +1112,33 @@ func (ss *ServiceSentinel) processReport(r ReportData, serverShared *ServerClass
 					// 证书过期提醒
 					if expiresNew.Before(time.Now().AddDate(0, 0, 7)) {
 						expiresTimeStr := expiresNew.Format("2006-01-02 15:04:05")
-						errMsg = Localizer.Tf(
-							"The TLS certificate will expire within seven days. Expiration time: %s",
-							expiresTimeStr,
-						)
+						msg := FormatTLSExpiringNotification(serviceName, expiresTimeStr)
 
 						// 静音规则： 服务id+证书过期时间
 						// 用于避免多个监测点对相同证书同时报警
 						muteLabel := NotificationMuteLabel.ServiceTLS(mh.GetId(), fmt.Sprintf("expire_%s", expiresTimeStr))
-						NotificationShared.SendNotificationAsync(notificationGroupID, fmt.Sprintf("[TLS] %s %s", serviceName, errMsg), muteLabel)
+						NotificationShared.SendNotificationAsync(notificationGroupID, msg, muteLabel, serverExtForNotification(reporterServer)...)
 					}
 
 					// 证书变更提醒
 					if isCertChanged {
-						errMsg = Localizer.Tf(
-							"TLS certificate changed, old: issuer %s, expires at %s; new: issuer %s, expires at %s",
-							oldCert[0], expiresOld.Format("2006-01-02 15:04:05"), newCert[0], expiresNew.Format("2006-01-02 15:04:05"))
+						msg := FormatTLSChangedNotification(
+							serviceName,
+							oldCert[0],
+							expiresOld.Format("2006-01-02 15:04:05"),
+							newCert[0],
+							expiresNew.Format("2006-01-02 15:04:05"),
+						)
 
 						oldRaw, newRaw, serviceID := ss.tlsCertCache[mh.GetId()], mh.Data, mh.GetId()
 						muteLabel := NotificationMuteLabel.ServiceTLS(serviceID, fmt.Sprintf("change_%x", sha256.Sum256([]byte(newRaw))))
-						NotificationShared.sendNotificationAsync(notificationGroupID, fmt.Sprintf("[TLS] %s %s", serviceName, errMsg), muteLabel, func() {
+						NotificationShared.sendNotificationAsync(notificationGroupID, msg, muteLabel, func() {
 							ss.serviceResponseDataStoreLock.Lock()
 							if ss.serviceCurrentStatusData[serviceID] != nil && ss.tlsCertCache[serviceID] == oldRaw {
 								ss.tlsCertCache[serviceID] = newRaw
 							}
 							ss.serviceResponseDataStoreLock.Unlock()
-						})
+						}, serverExtForNotification(reporterServer)...)
 					}
 				}
 			}
@@ -1107,12 +1166,12 @@ func delayCheck(r *ReportData, m map[uint64]*model.Server, ss *model.Service, mh
 	maxMuteLabel := NotificationMuteLabel.ServiceLatencyMax(mh.GetId())
 	if mh.Delay > ss.MaxLatency {
 		// 延迟超过最大值
-		msg := Localizer.Tf("[Latency] %s %2f > %2f, Reporter: %s", ss.Name, mh.Delay, ss.MaxLatency, reporterServer.Name)
-		NotificationShared.SendNotificationAsync(notificationGroupID, msg, minMuteLabel)
+		msg := FormatServiceLatencyNotification(ss.Name, reporterServer.Name, mh.Delay, ss.MaxLatency, true)
+		NotificationShared.SendNotificationAsync(notificationGroupID, msg, minMuteLabel, serverExtForNotification(reporterServer)...)
 	} else if mh.Delay < ss.MinLatency {
 		// 延迟低于最小值
-		msg := Localizer.Tf("[Latency] %s %2f < %2f, Reporter: %s", ss.Name, mh.Delay, ss.MinLatency, reporterServer.Name)
-		NotificationShared.SendNotificationAsync(notificationGroupID, msg, maxMuteLabel)
+		msg := FormatServiceLatencyNotification(ss.Name, reporterServer.Name, mh.Delay, ss.MinLatency, false)
+		NotificationShared.SendNotificationAsync(notificationGroupID, msg, maxMuteLabel, serverExtForNotification(reporterServer)...)
 	} else {
 		// 正常延迟， 清除静音缓存
 		NotificationShared.UnMuteNotification(notificationGroupID, minMuteLabel)
@@ -1121,7 +1180,7 @@ func delayCheck(r *ReportData, m map[uint64]*model.Server, ss *model.Service, mh
 }
 
 func notifyCheck(r *ReportData, m map[uint64]*model.Server,
-	ss *model.Service, mh *pb.TaskResult, lastStatus, stateCode uint8, stateEpoch uint64) {
+	ss *model.Service, mh *pb.TaskResult, lastStatus, stateCode uint8, upPercent uint64, hasStats bool, stateEpoch uint64) {
 	// GHSA-jx78-55p5-rwv5: guard against concurrent server deletion (same TOCTOU
 	// class as the 2026-07-21 fix, a few dozen lines lower in the same worker).
 	// ServerShared has its own lock; m is a snapshot taken outside
@@ -1133,16 +1192,16 @@ func notifyCheck(r *ReportData, m map[uint64]*model.Server,
 	isNeedSendNotification := ss.Notify && (lastStatus != 0 || stateCode == StatusDown)
 	if isNeedSendNotification && reporterServer != nil {
 		notificationGroupID := ss.NotificationGroupID
-		status := StatusCodeToString(stateCode)
-		var notificationMsg string
-		if mh.Data == "" {
-			notificationMsg = Localizer.Tf("[%s] %s Reporter: %s", status, ss.Name, reporterServer.Name)
-		} else {
-			notificationMsg = Localizer.Tf("[%s] %s Reporter: %s, Error: %s", status, ss.Name, reporterServer.Name, mh.Data)
+		// Successful HTTPS results carry certificate metadata, not an error.
+		// The aggregate service status alone does not tell us if this probe failed.
+		var probeErr string
+		if !mh.Successful {
+			probeErr = mh.Data
 		}
+		notificationMsg := FormatServiceStateNotification(ss.Name, stateCode, reporterServer.Name, upPercent, hasStats, mh.Delay, probeErr)
 		muteLabel := fmt.Sprintf("%s:%d:%d", NotificationMuteLabel.ServiceStateChanged(mh.GetId()), stateCode, stateEpoch)
 
-		NotificationShared.SendServiceState(mh.GetId(), notificationGroupID, notificationMsg, muteLabel)
+		NotificationShared.SendServiceState(mh.GetId(), notificationGroupID, notificationMsg, muteLabel, serverExtForNotification(reporterServer)...)
 	}
 
 	// 判断是否需要触发任务

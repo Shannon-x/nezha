@@ -18,6 +18,7 @@ import (
 
 var runtimeHolderInitMu sync.Mutex
 var nextServerReportSequence atomic.Uint64
+var nextDDNSRevision atomic.Uint64
 
 // nextServerSnapshotRevision orders the persisted runtime snapshots of
 // servers (see ServerSnapshot). It is seeded from the stored snapshots on
@@ -53,6 +54,7 @@ type Server struct {
 	DDNSProfilesRaw        string `gorm:"default:'[]';column:ddns_profiles_raw" json:"-"`
 	OverrideDDNSDomainsRaw string `gorm:"default:'{}';column:override_ddns_domains_raw" json:"-"`
 
+	ddnsRevision        atomic.Uint64
 	DDNSProfiles        []uint64            `gorm:"-" json:"ddns_profiles,omitempty" validate:"optional"` // DDNS配置
 	OverrideDDNSDomains map[uint64][]string `gorm:"-" json:"override_ddns_domains,omitempty" validate:"optional"`
 
@@ -131,11 +133,85 @@ type serverRuntimeHolder struct {
 	prevOut        uint64
 	// revision changes whenever host, state or the transfer snapshots change,
 	// so a persisted snapshot taken earlier never overwrites a later one.
-	revision uint64
+	revision         uint64
+	pendingLowerBoot *lowerBootCandidate
 	// countryCode is the country of the Agent's address. It is kept here, not
 	// only in Server.GeoIP, so that a snapshot reads it consistently with its
 	// revision.
 	countryCode string
+}
+
+type lowerBootCandidate struct {
+	bootTime       uint64
+	received       time.Time
+	reportSequence uint64
+}
+
+const (
+	// Allow the next periodic Host report (every ten minutes) plus collection delay.
+	hostBootTimeConfirmationWindow   = 15 * time.Minute
+	hostBootTimeFutureTolerance      = 5 * time.Minute
+	hostBootTimeClockStepJitter      = 2
+	hostBootTimeUptimeMatchTolerance = 30
+	hostBootTimeActiveReportWindow   = 2 * time.Minute
+	hostBootTimeWallClockEpoch       = 946684800 // 2000-01-01T00:00:00Z
+)
+
+func absDiffUint64(a, b uint64) uint64 {
+	if a >= b {
+		return a - b
+	}
+	return b - a
+}
+
+func isPlausibleForwardClockAdjustment(holder *serverRuntimeHolder, host *Host, createdAt time.Time) bool {
+	if createdAt.Unix() < hostBootTimeWallClockEpoch {
+		return false
+	}
+	if !holder.reporting || holder.state == nil || holder.state.Uptime == 0 || holder.lastActive.IsZero() {
+		return false
+	}
+	if createdAt.Before(holder.lastActive) || createdAt.Sub(holder.lastActive) > hostBootTimeActiveReportWindow {
+		return false
+	}
+	maxPlausible := uint64(createdAt.Add(hostBootTimeFutureTolerance).Unix())
+	if host.BootTime > maxPlausible {
+		return false
+	}
+	if host.BootTime-holder.host.BootTime <= hostBootTimeClockStepJitter {
+		return true
+	}
+	lastActiveUnix := holder.lastActive.Unix()
+	if lastActiveUnix <= 0 || holder.state.Uptime >= uint64(lastActiveUnix) {
+		return false
+	}
+	estimatedBoot := uint64(lastActiveUnix) - holder.state.Uptime
+	if absDiffUint64(holder.host.BootTime, estimatedBoot) > hostBootTimeUptimeMatchTolerance {
+		return absDiffUint64(host.BootTime, estimatedBoot) <= hostBootTimeUptimeMatchTolerance
+	}
+	// The Agent sends State before refreshing its cached boot time in Host.
+	// Even if uptime still points to the old boot, a boot well before the
+	// last live State cannot be a reboot since that report.
+	return host.BootTime+hostBootTimeUptimeMatchTolerance < uint64(lastActiveUnix)
+}
+
+func (holder *serverRuntimeHolder) confirmsLowerBoot(bootTime uint64, now time.Time) bool {
+	candidate := holder.pendingLowerBoot
+	if candidate == nil || bootTime == 0 || candidate.bootTime == 0 ||
+		now.Before(candidate.received) || now.Sub(candidate.received) > hostBootTimeConfirmationWindow ||
+		absDiffUint64(bootTime, candidate.bootTime) > hostBootTimeClockStepJitter {
+		return false
+	}
+	// Only a State received after the first Host can reflect the new cache.
+	if holder.reportSequence == candidate.reportSequence {
+		return true
+	}
+	if !holder.reporting || holder.state == nil || holder.state.Uptime == 0 ||
+		holder.lastActive.Unix() <= 0 || holder.state.Uptime >= uint64(holder.lastActive.Unix()) {
+		return false
+	}
+	estimatedBoot := uint64(holder.lastActive.Unix()) - holder.state.Uptime
+	return absDiffUint64(bootTime, estimatedBoot) <= hostBootTimeUptimeMatchTolerance
 }
 
 type StateStreamLease struct {
@@ -152,13 +228,14 @@ type RuntimeHandle struct {
 }
 
 type HostReportResult struct {
-	ServerID uint64
-	UUID     string
-	Applied  bool
-	Initial  bool
-	Equal    bool
-	Stale    bool
-	Restart  bool
+	ServerID      uint64
+	UUID          string
+	Applied       bool
+	Initial       bool
+	Equal         bool
+	Stale         bool
+	ClockAdjusted bool
+	Restart       bool
 	// HostChanged reports whether the stored host information changed, so
 	// that it has to be persisted again.
 	HostChanged bool
@@ -200,6 +277,7 @@ func (handle RuntimeHandle) ApplyHostReportWithRuntime(host *Host, createdAt tim
 	}
 	result := HostReportResult{ServerID: canonical.ID, UUID: canonical.UUID}
 	if holder.host == nil {
+		holder.pendingLowerBoot = nil
 		holder.host = cloneHost(host)
 		canonical.Host = cloneHost(host)
 		holder.revision = NextServerSnapshotRevision()
@@ -209,10 +287,29 @@ func (handle RuntimeHandle) ApplyHostReportWithRuntime(host *Host, createdAt tim
 		return result, nil
 	}
 	if host.BootTime < holder.host.BootTime {
+		futurePoisoned := false
+		if createdAt.Unix() >= hostBootTimeWallClockEpoch {
+			maxPlausible := uint64(createdAt.Add(hostBootTimeFutureTolerance).Unix())
+			futurePoisoned = holder.host.BootTime > maxPlausible && host.BootTime <= maxPlausible
+		}
+		if futurePoisoned || holder.confirmsLowerBoot(host.BootTime, createdAt) {
+			holder.pendingLowerBoot = nil
+			holder.host = cloneHost(host)
+			canonical.Host = cloneHost(host)
+			holder.revision = NextServerSnapshotRevision()
+			result.Applied = true
+			result.ClockAdjusted = true
+			result.HostChanged = true
+			return result, nil
+		}
+		holder.pendingLowerBoot = &lowerBootCandidate{
+			bootTime: host.BootTime, received: createdAt, reportSequence: holder.reportSequence,
+		}
 		result.Stale = true
 		return result, nil
 	}
 	if host.BootTime == holder.host.BootTime {
+		holder.pendingLowerBoot = nil
 		if !reflect.DeepEqual(holder.host, host) {
 			holder.revision = NextServerSnapshotRevision()
 			result.HostChanged = true
@@ -221,6 +318,16 @@ func (handle RuntimeHandle) ApplyHostReportWithRuntime(host *Host, createdAt tim
 		canonical.Host = cloneHost(host)
 		result.Applied = true
 		result.Equal = true
+		return result, nil
+	}
+	holder.pendingLowerBoot = nil
+	if isPlausibleForwardClockAdjustment(holder, host, createdAt) {
+		holder.host = cloneHost(host)
+		canonical.Host = cloneHost(host)
+		holder.revision = NextServerSnapshotRevision()
+		result.Applied = true
+		result.ClockAdjusted = true
+		result.HostChanged = true
 		return result, nil
 	}
 	result.Restart = true
@@ -318,6 +425,7 @@ func (lease StateStreamLease) clear(receiver *Server, sideEffect func()) bool {
 	// LastActive is kept so offline servers still show when they last
 	// reported; RuntimeSnapshot.Reporting turns false here instead.
 	lease.holder.stream = nil
+	lease.holder.pendingLowerBoot = nil
 	lease.holder.reporting = false
 	lease.holder.mu.Unlock()
 	if sideEffect != nil {
@@ -430,6 +538,7 @@ func (s *Server) AttachStateStream(stream pb.NezhaService_ReportSystemStateServe
 	holder.mu.Lock()
 	defer holder.mu.Unlock()
 	holder.generation++
+	holder.pendingLowerBoot = nil
 	holder.stream = stream
 	return StateStreamLease{holder: holder, generation: holder.generation}
 }
@@ -444,6 +553,7 @@ func (s *Server) RevokeStateStream() {
 	holder.mu.Lock()
 	defer holder.mu.Unlock()
 	holder.generation++
+	holder.pendingLowerBoot = nil
 	holder.stream = nil
 	// LastActive is kept for the same reason as in clear.
 	holder.reporting = false
@@ -465,6 +575,7 @@ func (s *Server) ClearStateStreamIfCurrent(lease StateStreamLease) bool {
 type RuntimeSnapshot struct {
 	State *HostState
 	Host  *Host
+	GeoIP *GeoIP `json:"-"` // In memory only; never persist an Agent address.
 	// LastActive is the time of the last accepted report. It is kept after the
 	// state stream ends so offline servers can still show when they last
 	// reported; use Reporting to tell whether that time is from a live stream.
@@ -506,7 +617,12 @@ func (s *Server) RuntimeSnapshot() RuntimeSnapshot {
 			holder.host = cloneHost(s.Host)
 		}
 	}
-	return RuntimeSnapshot{State: cloneHostState(holder.state), Host: cloneHost(holder.host), LastActive: holder.lastActive, Reporting: holder.reporting, ReportSequence: holder.reportSequence, PrevTransferInSnapshot: holder.prevIn, PrevTransferOutSnapshot: holder.prevOut, CountryCode: holder.countryCode, Revision: holder.revision}
+	var geo *GeoIP
+	if s.GeoIP != nil {
+		value := *s.GeoIP
+		geo = &value
+	}
+	return RuntimeSnapshot{State: cloneHostState(holder.state), Host: cloneHost(holder.host), GeoIP: geo, LastActive: holder.lastActive, Reporting: holder.reporting, ReportSequence: holder.reportSequence, PrevTransferInSnapshot: holder.prevIn, PrevTransferOutSnapshot: holder.prevOut, CountryCode: holder.countryCode, Revision: holder.revision}
 }
 
 func (s *Server) SetTransferSnapshots(inbound, outbound uint64) bool {
@@ -634,6 +750,7 @@ func (s *Server) SetHost(host *Host) bool {
 		holder.mu.Unlock()
 		return false
 	}
+	holder.pendingLowerBoot = nil
 	holder.host = cloneHost(host)
 	holder.revision = NextServerSnapshotRevision()
 	if holder.canonical != nil {
@@ -652,18 +769,19 @@ func (s *Server) TouchSnapshot() {
 	holder.mu.Unlock()
 }
 
-// SetCountryCode records the country of the Agent's address for snapshots and
-// reports whether it changed.
-func (s *Server) SetCountryCode(countryCode string) bool {
+// SwapGeoIP publishes a whole address report under the same lock used by
+// RuntimeSnapshot. Only a change of country affects persisted snapshots.
+func (s *Server) SwapGeoIP(geo GeoIP) (previous *GeoIP, countryChanged bool) {
 	holder := s.RuntimeHandle().holder
 	holder.mu.Lock()
 	defer holder.mu.Unlock()
-	if holder.countryCode == countryCode {
-		return false
+	previous, s.GeoIP = s.GeoIP, &geo
+	if holder.countryCode != geo.CountryCode {
+		holder.countryCode = geo.CountryCode
+		holder.revision = NextServerSnapshotRevision()
+		return previous, true
 	}
-	holder.countryCode = countryCode
-	holder.revision = NextServerSnapshotRevision()
-	return true
+	return previous, false
 }
 
 // ErrTaskStreamOffline is returned by SendTask when the agent has no
@@ -691,10 +809,28 @@ func InitServer(s *Server) {
 	s.runtime.Store(&serverRuntimeHolder{canonical: s, state: cloneHostState(s.State), host: cloneHost(s.Host), lastActive: s.LastActive, prevIn: s.PrevTransferInSnapshot, prevOut: s.PrevTransferOutSnapshot, countryCode: s.GeoIP.CountryCode})
 }
 
+// InheritDDNS keeps pending updates valid across metadata edits. Assign the
+// revision lazily so loaded servers and newly registered agents behave alike.
+func (s *Server) InheritDDNS(old *Server) {
+	if old.ddnsRevision.Load() == 0 {
+		old.ddnsRevision.CompareAndSwap(0, nextDDNSRevision.Add(1))
+	}
+	s.ddnsRevision.Store(old.ddnsRevision.Load())
+	s.EnableDDNS = old.EnableDDNS
+	s.DDNSProfiles, s.DDNSProfilesRaw = old.DDNSProfiles, old.DDNSProfilesRaw
+	s.OverrideDDNSDomains, s.OverrideDDNSDomainsRaw = old.OverrideDDNSDomains, old.OverrideDDNSDomainsRaw
+}
+
+// SameDDNSBinding compares revisions so removing and restoring a binding
+// cannot restart an old worker.
+func (s *Server) SameDDNSBinding(old *Server) bool {
+	revision := s.ddnsRevision.Load()
+	return s == old || (revision != 0 && revision == old.ddnsRevision.Load())
+}
+
 func (s *Server) CopyFromRunningServer(old *Server) {
 	runtimeHolderInitMu.Lock()
 	defer runtimeHolderInitMu.Unlock()
-	s.GeoIP = old.GeoIP
 	// Adopt the holder pointer verbatim so the new *Server shares the send
 	// mutex AND the stream identity with the old *Server; constructing a fresh
 	// holder via SetTaskStream(GetTaskStream()) would give the new object its
@@ -710,6 +846,7 @@ func (s *Server) CopyFromRunningServer(old *Server) {
 		holder = old.runtime.Load()
 	}
 	holder.mu.Lock()
+	s.GeoIP = old.GeoIP
 	holder.canonical = s
 	s.runtime.Store(holder)
 	s.State = cloneHostState(holder.state)
@@ -841,7 +978,7 @@ func (s *Server) RuntimeCopy(runtime RuntimeSnapshot) *Server {
 		OverrideDDNSDomains:     s.OverrideDDNSDomains,
 		Host:                    runtime.Host,
 		State:                   runtime.State,
-		GeoIP:                   s.GeoIP,
+		GeoIP:                   runtime.GeoIP,
 		LastActive:              runtime.LastActive,
 		ConfigCache:             s.ConfigCache,
 		PrevTransferInSnapshot:  runtime.PrevTransferInSnapshot,
@@ -906,6 +1043,39 @@ func DenyListSafeForLimitedPAT(tok APITokenAccessor, ownerUID uint64, denyServer
 		}
 	}
 	return true
+}
+
+// CoverAllTargetsForLimitedPAT returns the servers a *CoverAll resource
+// written by a server-limited PAT reaches now: the owner's fan-out set minus
+// denyServers, kept only where the PAT can access the server. ok is false
+// when the caller is not a server-limited PAT, so the resource keeps its
+// dynamic CoverAll semantics.
+//
+// GHSA-53gj-x4j5-53vc: DenyListSafeForLimitedPAT only proves containment for
+// the servers that exist at write time. The runtime (CronTrigger,
+// DispatchTask, alert evaluation) has no PAT context and covers every server
+// added later. A limited PAT write must therefore be stored as this explicit
+// allow-list, never as CoverAll.
+func CoverAllTargetsForLimitedPAT(tok APITokenAccessor, ownerUID uint64, denyServers []uint64) (targets []uint64, ok bool) {
+	if tok == nil {
+		return nil, false
+	}
+	if wl, isView := tok.(APITokenWhitelistView); isView && len(wl.ServerIDs()) == 0 {
+		return nil, false
+	}
+	denySet := make(map[uint64]struct{}, len(denyServers))
+	for _, id := range denyServers {
+		denySet[id] = struct{}{}
+	}
+	targets = make([]uint64, 0)
+	for _, id := range ownerEffectiveFanoutServerIDs(ownerUID) {
+		if _, denied := denySet[id]; denied || !tok.CanAccessServer(id) {
+			continue
+		}
+		targets = append(targets, id)
+	}
+	slices.Sort(targets)
+	return slices.Compact(targets), true
 }
 
 // ownerEffectiveFanoutServerIDs returns the server set the runtime dispatch
